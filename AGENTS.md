@@ -1,8 +1,7 @@
 # Agent & Contributor Rules
 
-## 1. Repository Visibility & Privacy Hygiene
-- Keep this repository **PRIVATE** until all pre-public audit items in `PROVENANCE.md` are resolved and verified.
-- **Zero private lab data in any commit, comment, README, spec, or evidence file**: no internal/private IP addresses, no lab hostnames, no MAC addresses/BSSIDs/SSIDs, no credentials, and no local user home paths.
+## 1. Repository Privacy & Hygiene
+- Treat every commit as public-facing: **zero private lab data in any commit, comment, README, spec, or evidence file** — no internal/private IP addresses, no lab hostnames, no MAC addresses/BSSIDs/SSIDs, no credentials, and no local user home paths.
 - Always run `python3 scripts/privacy-scan.py` before committing or pushing.
 
 ## 2. Strict Boundary with PCAPAI and App Repos

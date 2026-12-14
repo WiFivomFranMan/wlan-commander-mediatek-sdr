@@ -23,10 +23,9 @@ This repository was created as a clean, privacy-audited fresh import (no copied 
 - **External `w1700k_sdr.ko` and custom `w1700k_*.bin` firmware images**: excluded until upstream source and license are verified.
 - **Unreviewed experimental branches** (e.g. `gemini-sdr-spectrum`): excluded.
 
-## Pre-Public Audit Checklist
+## Audit & Follow-Up Status
 
-Before changing this repository from **private** to **public**:
-1. **RV32I source for `gpl/mt7925-mt7927/driver-experimental.patch` — RESOLVED**: checked-in GPL-2.0 RV32I assembly sources (`gpl/mt7925-mt7927/rv32/{mt7925_sdr_stub.S,mt7925_pse_pump.S,link.ld}`) and deterministic builder (`build_rv32.py --check`, wired into `tests/test_contracts.py`) verify exact byte-for-byte reproduction of both `wc_nonce_text[]` (1184 B, including PDA LFSR trailer), `wc25_rv32_pump[]` (59 words / 236 B), and the `0x22639063U` runtime branch hook.
-2. **Unify BirriaSDR extensions**: fold PCAPAI's finite-epoch re-arm and final-DMA drain observer into `third_party/birriasdr/` so PCAPAI and sensors pin one canonical copy.
-3. **Shared IQ reference fixtures**: sanitized deterministic synthetic 802.11a/g beacon IQ cross-decoder check (`tests/test_cross_decoder.c`) now verifies parity between `sensors/mt7925/wc_ofdm_demod` and `sensors/mt7921/wideband_ofdm_rx`; remaining follow-up is adding the matching parity check against PCAPAI's host Rust IQ decoder.
-4. **Full clean-room & privacy re-audit**: re-run `python3 scripts/privacy-scan.py` and `python3 tests/test_contracts.py` across the full tree.
+1. **RV32I source for `gpl/mt7925-mt7927/driver-experimental.patch` — RESOLVED**: checked-in GPL-2.0 RV32I assembly sources (`gpl/mt7925-mt7927/rv32/{mt7925_sdr_stub.S,mt7925_pse_pump.S,link.ld}`) and deterministic builder (`build_rv32.py --check`, wired into `tests/test_contracts.py`) verify exact byte-for-byte reproduction of both `wc_nonce_text[]` (1184 B, including PDA LFSR trailer), `wc25_rv32_pump[]` (59 words / 236 B), and the `0x22639063U` runtime branch hook. Verbatim `GPL-2.0-only` and `Linux-syscall-note` texts are included under `gpl/LICENSE` and `LICENSES/`.
+2. **Full clean-room & privacy audit — RESOLVED**: `scripts/privacy-scan.py` (0 findings) and `tests/test_contracts.py` (5/5 pass) verified across the full tree.
+3. **Post-1.0.39 follow-up — Unify BirriaSDR extensions**: fold PCAPAI's finite-epoch re-arm and final-DMA drain observer into `third_party/birriasdr/` so PCAPAI and sensors pin one canonical copy.
+4. **Post-1.0.39 follow-up — Host Rust IQ parity**: synthetic 802.11a/g beacon IQ cross-decoder check (`tests/test_cross_decoder.c`) verifies parity between `sensors/mt7925/wc_ofdm_demod` and `sensors/mt7921/wideband_ofdm_rx`; add the matching parity check against PCAPAI's host Rust IQ decoder when PCAPAI pins this repo.

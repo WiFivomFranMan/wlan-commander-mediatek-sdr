@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * AGENT 1037-A9000-SDR: PCAPAI's resident receiver program for the NETGEAR A9000 (MT7925U).
+ * Resident RV32I receiver program for the NETGEAR A9000 (MT7925U).
  * Original RV32I code, no vendor firmware. It runs from the MT7925 WM CPU's instruction RAM
  * (0x0090d000) after the boot ROM's ordinary FW_SCATTER download; everything it writes is
  * volatile RAM or registers (RF SPI bridge, ICAP/DFE) and a WFSYS reset clears it.
@@ -10,9 +10,9 @@
  * [11] last register key whose readback differed after cmd 9 (restore); [12] its saved
  *      original, [13] what it read back.
  * [14] tunes in a cmd 8 stream whose PLL did not report lock (sdr_tune_mhz rc 2).
- * [15] AGENT 1038-SDR-MAC: the MHz of the last such tune (0 when none).
- * [16] AGENT 1038-SDR-MAC: bit 31 set = analog LPF override (bits 1:0) for band tables.
- * [10] AGENT 1037-A9000-SDR: running count of 8-sample groups with a raw14 range violation
+ * [15] The MHz of the last unlocked tune (0 when none).
+ * [16] Bit 31 set = analog LPF override (bits 1:0) for band tables.
+ * [10] Running count of 8-sample groups with a raw14 range violation
  * during a cmd 8 stream (host clears it before the stream; pack28 drops the check bits, so the
  * host cannot see them any other way).
  */
@@ -37,7 +37,7 @@ static void delay_loops(uint32_t n) {
     }
 }
 
-/* AGENT 1037-A9000-SDR: every register this program changes is restored before the host
+/* Every register this program changes is restored before the host
  * resets WFSYS. WFSYS reset does not reset the A-die behind the RF SPI bridge (nor, safely
  * assumed, CONN_INFRA), and stock firmware does not reprogram all of it, so a front-end value
  * left here outlives the session: on 2026-11-30 the A9000's stock 5/6 GHz receive was dead
@@ -225,7 +225,7 @@ static void write_fe_table(const uint32_t *tab, uint32_t both_ports) {
     /* Re-write 0x451 after 0x002 so the band-specific 0x451 value takes effect */
     if (both_ports) rf_xfer(0u, 0x451u, tab[0], 0u);
     rf_xfer(1u, 0x451u, tab[0], 0u);
-    /* AGENT 1038-SDR-MAC: mailbox word 16 bit 31 overrides the band table's analog baseband
+    /* Mailbox word 16 bit 31 overrides the band table's analog baseband
      * LPF (0x100: 0=20, 1=40, 2=80, 3=160 MHz) for the sweep, so the host can trade span for
      * anti-alias rejection (the 160 MHz LPF passes beyond the 160 Msps Nyquist edge). */
     uint32_t lpf = REG32(MBOX_BASE + 64u);
@@ -332,7 +332,7 @@ static uint32_t sdr_tune_mhz(uint32_t freq_mhz, uint32_t vco_delay_loops, uint32
      * otherwise the first 5/6 GHz VCO cal rails at ca4=0x3ff10001. */
     if (!g_afe_armed) icap0_arm_after_tune();
 
-    /* AGENT 1038-SDR-MAC: the FIRST port-1 (5/6 GHz) VCO calibration of every session needs
+    /* The FIRST port-1 (5/6 GHz) VCO calibration of every session needs
      * 6-8 calibration triggers, not 1-2. Measured on an A9000 on macOS 2026-12-08 by
      * logging 0xca4 after each trigger of a session's first tune: 3ff10001 x5-6, 3ff10002,
      * 00010001, then a locked code (5570 MHz and 6025 MHz alike, from 2.4 GHz or from boot);
@@ -351,7 +351,7 @@ static uint32_t sdr_tune_mhz(uint32_t freq_mhz, uint32_t vco_delay_loops, uint32
         uint32_t d = vco_delay_loops + ((attempt < 4u) ? attempt : 4u) * 20000u;
         if (attempt > 0u) {
             /* Pulse a40 bit 20 and b80 low and reload a4b/a4a so VCO cal restarts cleanly after band wakeup */
-            /* AGENT 1038-SDR-MAC: both port-1 bands set bit 20 at tune (5 GHz 0x00100011,
+            /* Both port-1 bands set bit 20 at tune (5 GHz 0x00100011,
              * 6 GHz 0x00100010), so both get the pulse; it was 5 GHz only. */
             rf_xfer(1u, 0xa40u, a40_run, 0u);
             rf_xfer(1u, 0xb80u, 0x00000000u, 0u);
@@ -386,7 +386,7 @@ static uint32_t sdr_tune_mhz(uint32_t freq_mhz, uint32_t vco_delay_loops, uint32
         }
     }
     /* Clear VCO-cal bit 20 after lock to match stock (avoids +25 dB phase noise).
-     * AGENT 1038-SDR-MAC: this ran for 5 GHz only, so every 6 GHz capture ran with VCO cal
+     * Previously this ran for 5 GHz only, so every 6 GHz capture ran with VCO cal
      * still enabled (p1.a40=0x00100010, p1.b80=0x00000001 by --pll-readback): ~15-20% of
      * 6 GHz frames rose ~29 dB flat across the whole 160 MHz and --lpf had no effect there,
      * failing half-block selectivity at every LO (A9000, Dec 9 2026). */
@@ -642,7 +642,7 @@ void sdr_main(void) {
              * arg0 = n_hops | (rate << 8) | (use_pack28 << 10) | ((frames_per_hop - 1) << 12),
              * mbox[4] = vco_delay, mbox[5] = n_samples
              * Runs until mbox[0] != seq. Uses mbox[7]=prod_idx, mbox[8]=cons_idx, mbox[6]=last_ca4, mbox[5]=last_rc.
-             * AGENT 1037-A9000-SDR: frames_per_hop (1..256) captures that many frames per dwell with
+             * frames_per_hop (1..256) captures that many frames per dwell with
              * one tune, for the host's per-hop max-hold; mbox[14] counts tunes whose PLL did not
              * report lock (the host clears it before the stream).
              */
@@ -671,7 +671,7 @@ void sdr_main(void) {
                         last_freq = freq;
                         mbox[6] = last_ca4;
                         mbox[5] = last_rc;
-                        /* AGENT 1038-SDR-MAC: [15] names the frequency that did not lock, so
+                        /* [15] names the frequency that did not lock, so
                          * the host's error names it rather than the frame it was reading. */
                         if (last_rc) { mbox[14] += 1u; mbox[15] = freq; }
                     }
@@ -692,7 +692,7 @@ void sdr_main(void) {
             }
             continue;
         } else if (cmd == 12u) {
-            /* AGENT 1037-A9000-SDR: Zero-copy continuous circular ICAP0 -> PSE 256 KiB FIFO ring
+            /* Zero-copy continuous circular ICAP0 -> PSE 256 KiB FIFO ring
              * -> USB 3.0 Bulk-IN (ep_in0 0x84).
              * arg0   = target_pkts (4 KiB PSE frames; 512 dense 20 Msps samples per packet)
              * mbox[4] = ring_pages (default 2048 = 256 KiB = 64 x 4 KiB FIFO frames)
@@ -818,7 +818,7 @@ void sdr_main(void) {
                 sent++;
             }
 
-            /* AGENT WC-A9000-USB2: let the last enqueued frames leave before the PSE is re-laid out.
+            /* Let the last enqueued frames leave before the PSE is re-laid out.
              * On a USB 2 link a 4 KiB frame takes ~170 us on the wire; tearing the PSE down at once
              * lost every capture's last frame, and the orphaned queue entries wedged Bulk-IN after
              * ~46 captures (every later capture sent 2 frames). Host-set: mbox[20] =

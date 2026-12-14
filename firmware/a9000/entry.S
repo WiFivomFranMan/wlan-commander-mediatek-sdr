@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * AGENT 1037-A9000-SDR: entry of the A9000 receiver program (stack, .bss clear, sdr_main). */
+ * Entry of the A9000 receiver program (stack, .bss clear, sdr_main). */
     .section .text.entry, "ax"
     .global _start
 _start:

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * AGENT 1037-A9000-SDR: MT7925 WM instruction RAM (code) and data RAM (.bss) layout. */
+ * MT7925 WM instruction RAM (code) and data RAM (.bss) layout. */
 ENTRY(_start)
 
 MEMORY {
