@@ -597,14 +597,14 @@ static inline float mt7921_cal_adj_db(uint16_t mhz)
     return 0.0f;
 }
 
-static void pcap_init_mutex(pcap_writer_t *pw)
+static inline void pcap_init_mutex(pcap_writer_t *pw)
 {
     if (!pw->use_mutex) {
         pw->use_mutex = (pthread_mutex_init(&pw->mu, NULL) == 0);
     }
 }
 
-static bool pcap_open(pcap_writer_t *pw, const char *path)
+static inline bool pcap_open(pcap_writer_t *pw, const char *path)
 {
     pw->fp = fopen(path, "wb");
     pw->count = 0;
@@ -627,7 +627,7 @@ static inline void pcap_enable_mux(pcap_writer_t *pw, FILE *mux_fp, bool mgmt_on
     pcap_init_mutex(pw);
 }
 
-static void pcap_write_frame(pcap_writer_t *pw, double time_sec, uint16_t freq_mhz,
+static inline void pcap_write_frame(pcap_writer_t *pw, double time_sec, uint16_t freq_mhz,
                              uint8_t rate_mbps, int8_t rssi_dbfs,
                              const uint8_t *mpdu, uint16_t mpdu_len)
 {
@@ -730,7 +730,7 @@ static inline void pcap_flush(pcap_writer_t *pw)
     if (pw->use_mutex) pthread_mutex_unlock(&pw->mu);
 }
 
-static void pcap_close(pcap_writer_t *pw)
+static inline void pcap_close(pcap_writer_t *pw)
 {
     if (pw->fp) { fclose(pw->fp); pw->fp = NULL; }
     if (pw->use_mutex) { pthread_mutex_destroy(&pw->mu); pw->use_mutex = false; }

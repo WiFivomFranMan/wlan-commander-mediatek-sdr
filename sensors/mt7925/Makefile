@@ -7,7 +7,7 @@ BUILD_DIR ?= build
 
 .PHONY: all test clean
 
-all: $(BUILD_DIR)/wc-mt7925-fft $(BUILD_DIR)/test_ofdm_demod $(BUILD_DIR)/test_wc_mux_v2
+all: $(BUILD_DIR)/wc-mt7925-fft $(BUILD_DIR)/test_ofdm_demod $(BUILD_DIR)/test_wc_mux_v2 $(BUILD_DIR)/test_cross_decoder
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -21,9 +21,13 @@ $(BUILD_DIR)/test_ofdm_demod: test_ofdm_demod.c wc_ofdm_demod.c wc_ofdm_demod.h 
 $(BUILD_DIR)/test_wc_mux_v2: ../common/test_wc_mux_v2.c ../common/wc_mux_v2.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -Wpedantic -Werror -o $@ ../common/test_wc_mux_v2.c
 
-test: $(BUILD_DIR)/test_ofdm_demod $(BUILD_DIR)/test_wc_mux_v2 $(BUILD_DIR)/wc-mt7925-fft
+$(BUILD_DIR)/test_cross_decoder: ../../tests/test_cross_decoder.c wc_ofdm_demod.c wc_ofdm_demod.h ../mt7921/wideband_ofdm_core.h ../common/wc_mux_v2.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I. -I../mt7921 -o $@ ../../tests/test_cross_decoder.c wc_ofdm_demod.c $(LDFLAGS)
+
+test: $(BUILD_DIR)/test_ofdm_demod $(BUILD_DIR)/test_wc_mux_v2 $(BUILD_DIR)/test_cross_decoder $(BUILD_DIR)/wc-mt7925-fft
 	$(BUILD_DIR)/test_ofdm_demod
 	$(BUILD_DIR)/test_wc_mux_v2
+	$(BUILD_DIR)/test_cross_decoder
 	$(BUILD_DIR)/wc-mt7925-fft --selftest
 
 clean:

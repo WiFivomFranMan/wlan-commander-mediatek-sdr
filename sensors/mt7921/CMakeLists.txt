@@ -25,5 +25,15 @@ target_compile_features(test_wc_mux_v2 PRIVATE c_std_11)
 target_compile_options(test_wc_mux_v2 PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
 target_include_directories(test_wc_mux_v2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../common")
 
+add_executable(test_cross_decoder ../../tests/test_cross_decoder.c ../mt7925/wc_ofdm_demod.c)
+target_compile_features(test_cross_decoder PRIVATE c_std_11)
+target_compile_options(test_cross_decoder PRIVATE -O3 -Wall -Wextra -Werror)
+target_include_directories(test_cross_decoder PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../mt7925"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common")
+target_link_libraries(test_cross_decoder PRIVATE Threads::Threads m)
+
 add_test(NAME ofdm_multi_channel COMMAND wc-wideband-offline --selftest)
 add_test(NAME wc_mux_v2 COMMAND test_wc_mux_v2)
+add_test(NAME cross_decoder COMMAND test_cross_decoder)
