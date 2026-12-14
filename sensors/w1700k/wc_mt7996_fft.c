@@ -16,6 +16,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <math.h>
 #include <pthread.h>
 #include <signal.h>
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include "w1700k_sdr.h"
+#include "wc_mux_v2.h"
 #include "wc_ofdm_demod.h"
 #ifndef WC_OFDM_SEPARATE_TU
 #include "wc_ofdm_demod.c"
@@ -228,7 +230,8 @@ static void read_cpu(uint64_t *idle, uint64_t *total) {
     FILE *f = fopen("/proc/stat", "r");
     uint64_t v[10] = {0};
     if (f) {
-        if (fscanf(f, "cpu %lu %lu %lu %lu %lu %lu %lu %lu",
+        if (fscanf(f, "cpu %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                      " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64,
                    &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) >= 5) {
             *idle = v[3] + v[4];
             *total = v[0]+v[1]+v[2]+v[3]+v[4]+v[5]+v[6]+v[7];
@@ -363,6 +366,61 @@ static size_t build_wc_stats_pkt(uint8_t *sp, uint32_t bytes_per_sec) {
     memcpy(sp + 3, &slen, 4);
     memcpy(sp + 7 + 16, &bytes_per_sec, 4);
     return 7u + 20u;
+}
+
+static int emit_mt7996_mux_v2_hello(int fd, uint16_t usable_span_mhz,
+                                    const char *session_token, uint64_t *bytes_sent) {
+    static const uint16_t kRates[] = { 40u, 80u, 160u, 320u };
+    static const uint8_t kIqFmts[] = { WC_MUX_IQ_FMT_DENSE_RAW14 };
+    static const char *const kBands[] = { "2.4", "5", "6" };
+
+    wc_mux_hello_t h;
+    memset(&h, 0, sizeof(h));
+    h.session_token = (session_token && session_token[0]) ? session_token : "WLC_MT7996_SDR_SESSION_V1";
+    h.chip_id = "0x7990";
+    h.capability_id = "mt7996-w1700k-pcie-ondevice";
+    h.transport = "pcie-ap-internal";
+    h.supported_rates_msps = kRates;
+    h.num_rates = sizeof(kRates) / sizeof(kRates[0]);
+    h.usable_span_mhz = usable_span_mhz;
+    h.supported_iq_formats = kIqFmts;
+    h.num_iq_formats = sizeof(kIqFmts) / sizeof(kIqFmts[0]);
+    h.bands_ghz = kBands;
+    h.num_bands = sizeof(kBands) / sizeof(kBands[0]);
+    h.gain_control = "mt7996_rf_cmd";
+    h.calibration_status = "uncalibrated";
+
+    uint8_t buf[1024];
+    size_t n = wc_mux_build_hello(buf, sizeof(buf), &h);
+    if (n == 0u || write_all(fd, buf, n) < 0) return -1;
+    if (bytes_sent) *bytes_sent += n;
+    return 0;
+}
+
+static int emit_mt7996_mux_v2_hop_meta(int fd, uint64_t hop_seq, uint64_t hop_ts_us,
+                                       uint64_t sample_ts_us, uint16_t center_mhz,
+                                       uint16_t rate_msps, uint16_t nfft,
+                                       uint64_t *bytes_sent) {
+    wc_mux_hop_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.hop_seq = hop_seq;
+    m.hop_ts_us = hop_ts_us;
+    m.sample_ts_us = sample_ts_us;
+    m.center_mhz = center_mhz;
+    m.sample_rate_msps = rate_msps;
+    m.usable_span_mhz = rate_msps;
+    m.dc_notch_bins = 7u;
+    m.nfft = nfft;
+    m.agc_enabled = 1;
+    m.gain_held = 0;
+    m.level_unit = "dbfs";
+    m.calibration_id = NULL;
+
+    uint8_t buf[512];
+    size_t n = wc_mux_build_hop_meta(buf, sizeof(buf), &m);
+    if (n == 0u || write_all(fd, buf, n) < 0) return -1;
+    if (bytes_sent) *bytes_sent += n;
+    return 0;
 }
 
 /* ---- /dev/w1700k-sdr low-level ioctl & mailbox helpers ---- */
@@ -1050,6 +1108,7 @@ int main(int argc, char **argv) {
     const char *eeprom_path = "/dev/ubi0_2";
     double dur = 3.0;
     int mux = 0;
+    int mux_v2 = 0;
     int raw_db = 0;
     int iq_demod = 0;
     int init_only = 0;
@@ -1060,11 +1119,13 @@ int main(int argc, char **argv) {
     int frames_per_hop = 0;
     double target_fps = 0.0;
     float cal_offset = NAN;
+    const char *session_token = NULL;
     uint16_t hops[MAX_HOPS];
     int n_hops = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mux-stdout")) mux = 1;
+        else if (!strcmp(argv[i], "--mux-v2")) mux_v2 = 1;
         else if (!strcmp(argv[i], "--raw-db")) raw_db = 1;
         else if (!strcmp(argv[i], "--iq-demod") || !strcmp(argv[i], "--iq-scan")) iq_demod = 1;
         else if (!strcmp(argv[i], "--squelch-db") && i + 1 < argc) { (void)atof(argv[++i]); }
@@ -1078,6 +1139,7 @@ int main(int argc, char **argv) {
             const char *token = argv[++i];
             if (strlen(token) != 32) return 2;
             for (int k = 0; k < 32; k++) if (!isxdigit((unsigned char)token[k])) return 2;
+            session_token = token;
         }
         else if (!strcmp(argv[i], "--center") && i + 1 < argc) center_mhz = (uint16_t)atoi(argv[++i]);
         else if ((!strcmp(argv[i], "--span") || !strcmp(argv[i], "--rate")) && i + 1 < argc) span_mhz = (uint16_t)atoi(argv[++i]);
@@ -1273,6 +1335,7 @@ int main(int argc, char **argv) {
     double s0 = now_s(), last_stats = s0;
     int frames = 0, sweeps = 0, bad14 = 0, failed = 0;
     uint64_t bytes_sent = 0, frames_decoded = 0;
+    uint64_t hop_seq = 0;
     wc_ofdm_ctx_t *demod = iq_demod ? wc_ofdm_create(span_mhz) : NULL;
     struct demod_ring_scratch *dsc = demod ? (struct demod_ring_scratch *)calloc(1, sizeof(*dsc)) : NULL;
     if (dsc) {
@@ -1289,9 +1352,16 @@ int main(int argc, char **argv) {
     int floor_db_cnt = 0;
     int hop_idx = 0;
 
-    while (!g_stop && !pctx.finished && (dur <= 0.0 || (now_s() - s0) < dur)) {
+    if (mux && mux_v2) {
+        if (emit_mt7996_mux_v2_hello(STDOUT_FILENO, span_mhz, session_token, &bytes_sent) < 0) {
+            failed = 1;
+        }
+    }
+
+    while (!failed && !g_stop && !pctx.finished && (dur <= 0.0 || (now_s() - s0) < dur)) {
         double ft0 = now_s();
         uint16_t cur_mhz = hops[hop_idx];
+        uint64_t hop_ts_us = wall_us();
         int target_band = band_for_mhz(cur_mhz);
         float hop_cal = isnan(cal_offset) ? (raw_db ? 0.0f : default_cal_db(cur_mhz)) : cal_offset;
 
@@ -1323,6 +1393,7 @@ int main(int argc, char **argv) {
             }
             demod_seq = last_seq;
             hop_enter_s = now_s();
+            hop_ts_us = wall_us();
         }
 
         for (int j = 0; j < cur_nfft; j++) { hop_max_db[j] = -999.0f; hop_sum_db[j] = 0.0f; }
@@ -1377,7 +1448,15 @@ int main(int argc, char **argv) {
         }
 
         if (mux) {
-            size_t nbytes = build_wc_fft_pkt(pkt, wall_us(), cur_mhz, span_mhz,
+            uint64_t sample_ts_us = wall_us();
+            if (mux_v2) {
+                if (emit_mt7996_mux_v2_hop_meta(STDOUT_FILENO, ++hop_seq, hop_ts_us, sample_ts_us,
+                                                cur_mhz, span_mhz, (uint16_t)cur_nfft,
+                                                &bytes_sent) < 0) {
+                    break;
+                }
+            }
+            size_t nbytes = build_wc_fft_pkt(pkt, sample_ts_us, cur_mhz, span_mhz,
                                              (uint16_t)cur_nfft, hop_max_db, avg_db[hop_idx]);
             if (write_all(STDOUT_FILENO, pkt, nbytes) < 0) break;
             bytes_sent += nbytes;

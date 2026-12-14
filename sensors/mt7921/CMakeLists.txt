@@ -12,7 +12,7 @@ add_executable(wc-wideband-rx wideband_live_rx.c $<TARGET_OBJECTS:birriasdr_obje
 target_compile_features(wc-wideband-rx PRIVATE c_std_11)
 target_compile_options(wc-wideband-rx PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(wc-wideband-rx PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
-target_include_directories(wc-wideband-rx PRIVATE "${BIRRIASDR_DIR}/include" "${BIRRIASDR_DIR}/src" ${LIBUSB_INCLUDE_DIR})
+target_include_directories(wc-wideband-rx PRIVATE "${BIRRIASDR_DIR}/include" "${BIRRIASDR_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/../common" ${LIBUSB_INCLUDE_DIR})
 target_link_libraries(wc-wideband-rx PRIVATE ${LIBUSB_LIBRARY} Threads::Threads m)
 
 add_executable(wc-wideband-offline wideband_ofdm_rx.c)
@@ -20,4 +20,10 @@ target_compile_features(wc-wideband-offline PRIVATE c_std_11)
 target_compile_options(wc-wideband-offline PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
 target_link_libraries(wc-wideband-offline PRIVATE Threads::Threads m)
 
+add_executable(test_wc_mux_v2 ../common/test_wc_mux_v2.c)
+target_compile_features(test_wc_mux_v2 PRIVATE c_std_11)
+target_compile_options(test_wc_mux_v2 PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(test_wc_mux_v2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../common")
+
 add_test(NAME ofdm_multi_channel COMMAND wc-wideband-offline --selftest)
+add_test(NAME wc_mux_v2 COMMAND test_wc_mux_v2)

@@ -8,6 +8,7 @@
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <ctype.h>
+#include <inttypes.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -23,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "wc_mux_v2.h"
 #include "wc_ofdm_demod.h"
 #ifndef WC_OFDM_SEPARATE_TU
 #include "wc_ofdm_demod.c"
@@ -102,7 +104,8 @@ static void read_cpu(uint64_t *idle, uint64_t *total) {
     FILE *f = fopen("/proc/stat", "r");
     uint64_t v[10] = {0};
     if (f) {
-        if (fscanf(f, "cpu %lu %lu %lu %lu %lu %lu %lu %lu",
+        if (fscanf(f, "cpu %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64
+                      " %" SCNu64 " %" SCNu64 " %" SCNu64 " %" SCNu64,
                    &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) >= 5) {
             *idle = v[3] + v[4];
             *total = v[0]+v[1]+v[2]+v[3]+v[4]+v[5]+v[6]+v[7];
@@ -209,6 +212,8 @@ static ssize_t read_full_burst(int fd, uint32_t *buf, size_t max_bytes) {
 struct iq_slot {
     uint32_t *burst;
     size_t n_samp;
+    uint64_t hop_seq;
+    uint64_t hop_ts_us;
     uint64_t cap_ts_us;
     uint16_t cur_mhz;
     int hop_idx;
@@ -229,6 +234,7 @@ struct iq_pipe {
     /* Immutable worker config */
     uint16_t eff_rate;
     int mux;
+    int mux_v2;
     int iq_demod;
     float squelch_lin;
     double s0;
@@ -270,7 +276,65 @@ static void on_demod_frame(const wc_ofdm_frame_t *frame, void *user) {
     }
 }
 
+static int emit_mt7925_mux_v2_hello(int fd, uint16_t usable_span_mhz, int is_320_capable,
+                                    const char *session_token, uint64_t *bytes_sent) {
+    static const uint16_t kRates160[] = { 20u, 40u, 80u, 160u };
+    static const uint16_t kRates320[] = { 20u, 40u, 80u, 160u, 320u };
+    static const uint8_t kIqFmts[] = { WC_MUX_IQ_FMT_DENSE_RAW14 };
+    static const char *const kBands[] = { "2.4", "5", "6" };
+
+    wc_mux_hello_t h;
+    memset(&h, 0, sizeof(h));
+    h.session_token = (session_token && session_token[0]) ? session_token : "WLC_MT7925_SDR_SESSION_V1";
+    h.chip_id = is_320_capable ? "0x7927" : "0x7925";
+    h.capability_id = is_320_capable ? "mt7927-pcie-gen3" : "mt7925e-pcie-gen2";
+    h.transport = is_320_capable ? "pcie-gen3" : "pcie-gen2";
+    h.supported_rates_msps = is_320_capable ? kRates320 : kRates160;
+    h.num_rates = is_320_capable ? (sizeof(kRates320) / sizeof(kRates320[0]))
+                                 : (sizeof(kRates160) / sizeof(kRates160[0]));
+    h.usable_span_mhz = usable_span_mhz;
+    h.supported_iq_formats = kIqFmts;
+    h.num_iq_formats = sizeof(kIqFmts) / sizeof(kIqFmts[0]);
+    h.bands_ghz = kBands;
+    h.num_bands = sizeof(kBands) / sizeof(kBands[0]);
+    h.gain_control = "firmware_agc";
+    h.calibration_status = "uncalibrated";
+
+    uint8_t buf[1024];
+    size_t n = wc_mux_build_hello(buf, sizeof(buf), &h);
+    if (n == 0u || write_all(fd, buf, n) < 0) return -1;
+    if (bytes_sent) *bytes_sent += n;
+    return 0;
+}
+
+static int emit_mt7925_mux_v2_hop_meta(int fd, uint64_t hop_seq, uint64_t hop_ts_us,
+                                       uint64_t sample_ts_us, uint16_t center_mhz,
+                                       uint16_t rate_msps, uint16_t nfft,
+                                       uint64_t *bytes_sent) {
+    wc_mux_hop_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.hop_seq = hop_seq;
+    m.hop_ts_us = hop_ts_us;
+    m.sample_ts_us = sample_ts_us;
+    m.center_mhz = center_mhz;
+    m.sample_rate_msps = rate_msps;
+    m.usable_span_mhz = rate_msps;
+    m.dc_notch_bins = 7u;
+    m.nfft = nfft;
+    m.agc_enabled = 1;
+    m.gain_held = 0;
+    m.level_unit = "dbfs";
+    m.calibration_id = NULL;
+
+    uint8_t buf[512];
+    size_t n = wc_mux_build_hop_meta(buf, sizeof(buf), &m);
+    if (n == 0u || write_all(fd, buf, n) < 0) return -1;
+    if (bytes_sent) *bytes_sent += n;
+    return 0;
+}
+
 static void pin_worker_cpus(void) {
+#ifdef __linux__
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu >= 4) {
         cpu_set_t set;
@@ -284,9 +348,11 @@ static void pin_worker_cpus(void) {
         CPU_SET(0, &set);
         pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     }
+#endif
 }
 
 static void configure_reader_rt(void) {
+#ifdef __linux__
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpu >= 2) {
         cpu_set_t set;
@@ -302,6 +368,7 @@ static void configure_reader_rt(void) {
     if (sched_setscheduler(0, SCHED_FIFO, &sp) != 0) {
         (void)setpriority(PRIO_PROCESS, 0, -20);
     }
+#endif
 }
 
 static void *iq_scan_worker(void *arg) {
@@ -407,7 +474,15 @@ static void *iq_scan_worker(void *arg) {
             }
         }
 
-        if (p->mux) {
+        if (p->mux && p->mux_v2) {
+            if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, sl->hop_seq, sl->hop_ts_us,
+                                            cap_ts_us, cur_mhz, p->eff_rate, NFFT,
+                                            &p->bytes_sent) < 0) {
+                write_err = 1;
+                g_stop = 1;
+            }
+        }
+        if (p->mux && !write_err) {
             uint32_t plen = 14 + NFFT * 4;
             uint16_t rate_msps = p->eff_rate, nfft = NFFT;
             fft_pkt[0] = 0x57; fft_pkt[1] = 0x43; fft_pkt[2] = 2;
@@ -495,7 +570,15 @@ static void *iq_scan_worker(void *arg) {
                     size_t rem = s1 - burst_off;
                     uint32_t scnt = (uint32_t)(rem > MAX_IQ_CHUNK_SAMPLES ? MAX_IQ_CHUNK_SAMPLES : rem);
                     if (scnt > p->max_chunk_samples) p->max_chunk_samples = scnt;
-                    if (p->mux) {
+                    if (p->mux && p->mux_v2) {
+            if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, sl->hop_seq, sl->hop_ts_us,
+                                            cap_ts_us, cur_mhz, p->eff_rate, NFFT,
+                                            &p->bytes_sent) < 0) {
+                write_err = 1;
+                g_stop = 1;
+            }
+        }
+        if (p->mux && !write_err) {
                         uint32_t plen = 24u + scnt * 4u;
                         uint64_t bts = cap_ts_us + (uint64_t)(burst_off / p->eff_rate);
                         uint16_t rate_msps = p->eff_rate;
@@ -566,8 +649,9 @@ static void *iq_scan_worker(void *arg) {
 }
 
 static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double dur,
-                       uint16_t iq_rate_msps, int mux, int iq_demod, int raw_db, float cal_offset,
-                       float squelch_db, const char *iface) {
+                       uint16_t iq_rate_msps, int mux, int mux_v2, int iq_demod, int raw_db,
+                       float cal_offset, float squelch_db, const char *iface,
+                       const char *session_token) {
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq_burst", O_RDONLY);
     if (fd < 0) { perror("open /sys/kernel/debug/wc_mt7925_sdr/iq_burst"); return 1; }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -629,9 +713,24 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
     pthread_cond_init(&pipe.cv_free, NULL);
     pipe.eff_rate = eff_rate;
     pipe.mux = mux;
+    pipe.mux_v2 = mux_v2;
     pipe.iq_demod = iq_demod;
     pipe.squelch_lin = powf(10.0f, squelch_db / 10.0f);
     pipe.max_blks = (max_bytes / 4u) / blk_sz;
+
+    if (mux && mux_v2) {
+        if (emit_mt7925_mux_v2_hello(STDOUT_FILENO, eff_rate, eff_rate >= 320u,
+                                     session_token, &pipe.bytes_sent) < 0) {
+            pthread_cond_destroy(&pipe.cv_free);
+            pthread_cond_destroy(&pipe.cv_full);
+            pthread_mutex_destroy(&pipe.mu);
+            free(pipe.slots[0].burst);
+            free(pipe.slots[1].burst);
+            if (freq_fd >= 0) close(freq_fd);
+            close(fd);
+            return 1;
+        }
+    }
 
     uint64_t i0, t0, i1, t1;
     read_cpu(&i0, &t0);
@@ -652,10 +751,12 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
     }
 
     int hops_done = 0, sweeps = 0, hop_idx = 0, failed = 0;
+    uint64_t hop_seq = 0;
 
     while (!g_stop && (dur <= 0.0 || (now_s() - s0) < dur)) {
         uint16_t cur_mhz = hops[hop_idx];
         float hop_cal = isnan(cal_offset) ? (raw_db ? 0.0f : default_cal_db(cur_mhz)) : cal_offset;
+        uint64_t hop_ts_us = wall_us();
         if (n_hops > 1 || hops_done == 0) {
             int trc = (freq_fd >= 0) ? tune_freq(freq_fd, cur_mhz) : tune_iw(iface, cur_mhz, eff_rate);
             if (trc != 0) {
@@ -663,6 +764,7 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
                 failed = 1;
                 break;
             }
+            hop_ts_us = wall_us();
         }
 
         int stop_pipe = 0;
@@ -688,6 +790,8 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
             }
 
             sl->n_samp = (size_t)nbytes / 4u;
+            sl->hop_seq = ++hop_seq;
+            sl->hop_ts_us = hop_ts_us;
             sl->cap_ts_us = cap_ts_us;
             sl->cur_mhz = cur_mhz;
             sl->hop_idx = hop_idx;
@@ -987,6 +1091,7 @@ int main(int argc, char **argv) {
     }
     double dur = 3.0;
     int mux = 0;
+    int mux_v2 = 0;
     int raw_db = 0;
     int iq_scan = 0;
     int iq_demod = 0;
@@ -999,11 +1104,13 @@ int main(int argc, char **argv) {
     double target_fps = 0.0;
     float cal_offset = NAN;
     const char *iface = NULL;
+    const char *session_token = NULL;
     uint16_t hops[MAX_HOPS];
     int n_hops = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mux-stdout")) mux = 1;
+        else if (!strcmp(argv[i], "--mux-v2")) mux_v2 = 1;
         else if (!strcmp(argv[i], "--iq-scan")) iq_scan = 1;
         else if (!strcmp(argv[i], "--iq-demod")) { iq_scan = 1; iq_demod = 1; }
         else if (!strcmp(argv[i], "--dwell-ms") && i + 1 < argc) {
@@ -1015,6 +1122,7 @@ int main(int argc, char **argv) {
             const char *token = argv[++i];
             if (strlen(token) != 32) return 2;
             for (int k = 0; k < 32; k++) if (!isxdigit((unsigned char)token[k])) return 2;
+            session_token = token;
         }
         else if (!strcmp(argv[i], "--raw-db")) raw_db = 1;
         else if (!strcmp(argv[i], "--iface") && i + 1 < argc) iface = argv[++i];
@@ -1054,7 +1162,8 @@ int main(int argc, char **argv) {
                            (span_mhz == 20) ? 20u :
                            (span_mhz == 80) ? 80u :
                            (span_mhz >= 160) ? 160u : 40u;
-        return run_iq_scan(hops, n_hops, dwell_ms, dur, iq_rate, mux, iq_demod, raw_db, cal_offset, squelch_db, iface);
+        return run_iq_scan(hops, n_hops, dwell_ms, dur, iq_rate, mux, mux_v2, iq_demod, raw_db,
+                           cal_offset, squelch_db, iface, session_token);
     }
 
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq", O_RDONLY);
@@ -1112,12 +1221,21 @@ int main(int argc, char **argv) {
     double s0 = now_s(), last_stats = s0;
     int frames = 0, sweeps = 0, bad14 = 0, failed = 0;
     uint64_t bytes_sent = 0;
+    uint64_t hop_seq = 0;
     float peak_db = -999.0f;
     int hop_idx = 0;
 
-    while (!g_stop && (dur <= 0.0 || (now_s() - s0) < dur)) {
+    if (mux && mux_v2) {
+        if (emit_mt7925_mux_v2_hello(STDOUT_FILENO, report_rate_msps, report_rate_msps >= 320u,
+                                     session_token, &bytes_sent) < 0) {
+            failed = 1;
+        }
+    }
+
+    while (!failed && !g_stop && (dur <= 0.0 || (now_s() - s0) < dur)) {
         double ft0 = now_s();
         uint16_t cur_mhz = hops[hop_idx];
+        uint64_t hop_ts_us = wall_us();
         float hop_cal = cal_offset;
         if (isnan(hop_cal)) {
             hop_cal = raw_db ? 0.0f : default_cal_db(cur_mhz);
@@ -1130,6 +1248,7 @@ int main(int argc, char **argv) {
                 failed = 1;
                 break;
             }
+            hop_ts_us = wall_us();
             if (freq_fd < 0) {
                 /* Discard 1 warmup frame after mac80211 channel switch */
                 if (pread(fd, raw, sizeof(raw), 0) < 0) {}
@@ -1179,6 +1298,12 @@ int main(int argc, char **argv) {
             /* Always report real hardware sample rate (never an unproven CLI span label). */
             uint16_t cur_hw = read_hw_rate_msps();
             uint16_t rate_msps = cur_hw ? cur_hw : report_rate_msps;
+            if (mux_v2) {
+                if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, ++hop_seq, hop_ts_us, ts,
+                                                cur_mhz, rate_msps, nfft, &bytes_sent) < 0) {
+                    break;
+                }
+            }
             pkt[0] = 0x57; pkt[1] = 0x43; pkt[2] = 2;
             memcpy(pkt + 3, &plen, 4);
             memcpy(pkt + 7, &ts, 8);

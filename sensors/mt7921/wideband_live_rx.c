@@ -9,6 +9,7 @@
  */
 #include "birriasdr.h"
 #include "chips/mt7921.h"
+#include "wc_mux_v2.h"
 #include "wideband_ofdm_core.h"
 
 #include <pthread.h>
@@ -39,8 +40,10 @@ typedef struct {
     double duration_sec;
     bool verbose;
     bool spectrum_only;
+    bool mux_v2;
     uint32_t chunk_samples;
     int gain_level; /* 0=released, 1=low, 2=high */
+    uint64_t mux_hop_seq;
 
     /* Ring buffer between USB RX callback and DSP worker */
     iq_chunk_t ring[RING_SLOTS];
@@ -201,6 +204,70 @@ static void *extract_worker(void *arg)
     return NULL;
 }
 
+static struct birriasdr_gain gain_for_band(int gain_level, uint16_t mhz);
+
+static void emit_mt7921_mux_v2_hello(live_ctx_t *ctx)
+{
+    static const uint16_t kRates[] = { 20u, 40u, 80u, 160u };
+    static const uint8_t kIqFmts[] = { WC_MUX_IQ_FMT_SC16 };
+    static const char *const kBands[] = { "2.4" };
+
+    wc_mux_hello_t h;
+    memset(&h, 0, sizeof(h));
+    h.session_token = "WLC_MT7921_SDR_SESSION_V1";
+    h.chip_id = "0x7961";
+    h.capability_id = "mt7921au-usb3-birriasdr";
+    h.transport = "usb3-superspeed";
+    h.supported_rates_msps = kRates;
+    h.num_rates = sizeof(kRates) / sizeof(kRates[0]);
+    h.usable_span_mhz = (uint16_t)ctx->rate_msps;
+    h.supported_iq_formats = kIqFmts;
+    h.num_iq_formats = sizeof(kIqFmts) / sizeof(kIqFmts[0]);
+    h.bands_ghz = kBands;
+    h.num_bands = sizeof(kBands) / sizeof(kBands[0]);
+    h.gain_control = (ctx->gain_level > 0) ? "fixed_lna_lpf" : "agc_released";
+    h.calibration_status = "uncalibrated";
+
+    uint8_t buf[1024];
+    size_t n = wc_mux_build_hello(buf, sizeof(buf), &h);
+    if (n > 0u) {
+        pcap_write_mux_raw(&ctx->pw, buf, n);
+    }
+}
+
+static void emit_mt7921_mux_v2_hop_meta(live_ctx_t *ctx, double epoch_sec, uint16_t center_mhz)
+{
+    struct birriasdr_gain g = (ctx->gain_level > 0)
+        ? gain_for_band(ctx->gain_level, center_mhz)
+        : (struct birriasdr_gain){0, 0, 0};
+    uint64_t ts_us = (uint64_t)(epoch_sec * 1e6);
+
+    wc_mux_hop_meta_t m;
+    memset(&m, 0, sizeof(m));
+    m.hop_seq = ++ctx->mux_hop_seq;
+    m.hop_ts_us = ts_us;
+    m.sample_ts_us = ts_us;
+    m.center_mhz = center_mhz;
+    m.sample_rate_msps = (uint16_t)ctx->rate_msps;
+    m.usable_span_mhz = (uint16_t)ctx->rate_msps;
+    m.dc_notch_bins = 0u;
+    m.nfft = SPEC_NFFT;
+    m.agc_enabled = (ctx->gain_level == 0) ? 1 : 0;
+    m.gain_held = (ctx->gain_level > 0) ? 1 : 0;
+    m.lna_idx = g.lna;
+    m.lpf_idx = g.lpf;
+    m.digital_gain = g.digital;
+    m.restore_mismatch = 0u;
+    m.level_unit = "dbfs";
+    m.calibration_id = NULL;
+
+    uint8_t buf[512];
+    size_t n = wc_mux_build_hop_meta(buf, sizeof(buf), &m);
+    if (n > 0u) {
+        pcap_write_mux_raw(&ctx->pw, buf, n);
+    }
+}
+
 static void *dsp_worker_main(void *arg)
 {
     live_ctx_t *ctx = (live_ctx_t *)arg;
@@ -310,6 +377,9 @@ static void *dsp_worker_main(void *arg)
                 last_spec_only_center = chunk.center_mhz;
                 double f_start_mhz = (double)chunk.center_mhz - (double)ctx->rate_msps * 0.5;
                 if (ctx->pw.mux_fp) {
+                    if (ctx->mux_v2) {
+                        emit_mt7921_mux_v2_hop_meta(ctx, chunk.epoch_sec, chunk.center_mhz);
+                    }
                     pcap_write_mux_fft(&ctx->pw, chunk.epoch_sec, chunk.center_mhz,
                                        (uint16_t)ctx->rate_msps, max_dbfs, avg_dbfs, SPEC_NFFT);
                     pcap_flush(&ctx->pw);
@@ -413,6 +483,9 @@ static void *dsp_worker_main(void *arg)
             static double last_mux_fft = 0.0;
             static uint16_t last_mux_center = 0;
             if (chunk.center_mhz != last_mux_center || (chunk.epoch_sec - last_mux_fft) >= 0.08) {
+                if (ctx->mux_v2) {
+                    emit_mt7921_mux_v2_hop_meta(ctx, chunk.epoch_sec, chunk.center_mhz);
+                }
                 pcap_write_mux_fft(&ctx->pw, chunk.epoch_sec, chunk.center_mhz,
                                    (uint16_t)ctx->rate_msps, max_dbfs, avg_dbfs, SPEC_NFFT);
                 last_mux_fft = chunk.epoch_sec;
@@ -588,6 +661,8 @@ int main(int argc, char **argv)
         } else if (!strcmp(argv[i], "--mux-stdout")) {
             mux_stdout = true;
             ctx.verbose = false;
+        } else if (!strcmp(argv[i], "--mux-v2")) {
+            ctx.mux_v2 = true;
         } else if (!strcmp(argv[i], "--mgmt-only")) {
             mgmt_only = true;
         } else if (!strcmp(argv[i], "--spectrum-only")) {
@@ -598,7 +673,7 @@ int main(int argc, char **argv)
             fprintf(stderr,
                     "Usage: %s [--centers 5210,5290,...] [--rate 160|80|40|20] [--dwell-ms 250]\n"
                     "          [--duration 5] [--gain high|low|released] [--squelch N]\n"
-                    "          [--pcap OUT.pcap] [--spectrum OUT.jsonl] [--mux-stdout] [--mgmt-only] [--spectrum-only] [--quiet]\n",
+                    "          [--pcap OUT.pcap] [--spectrum OUT.jsonl] [--mux-stdout] [--mux-v2] [--mgmt-only] [--spectrum-only] [--quiet]\n",
                     argv[0]);
             return 2;
         }
@@ -679,6 +754,10 @@ int main(int argc, char **argv)
     fprintf(log_fp, "Live wideband 802.11a/g capture: %d MSps (%d x 20 MHz), %d center(s), dwell=%d ms, duration=%.1f s, gain=%s, squelch=%u\n",
             ctx.rate_msps, ctx.M, ctx.n_centers, ctx.dwell_ms, ctx.duration_sec, gain_mode,
             (unsigned)squelch_arg);
+
+    if (mux_stdout && ctx.mux_v2) {
+        emit_mt7921_mux_v2_hello(&ctx);
+    }
 
     pthread_t dsp_th, ctrl_th;
     pthread_create(&dsp_th, NULL, dsp_worker_main, &ctx);

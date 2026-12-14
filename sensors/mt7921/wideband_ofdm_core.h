@@ -712,6 +712,15 @@ static inline void pcap_write_mux_fft(pcap_writer_t *pw, double time_sec, uint16
     if (pw->use_mutex) pthread_mutex_unlock(&pw->mu);
 }
 
+static inline void pcap_write_mux_raw(pcap_writer_t *pw, const uint8_t *buf, size_t len)
+{
+    if (!pw || !pw->mux_fp || !buf || len == 0u) return;
+    if (pw->use_mutex) pthread_mutex_lock(&pw->mu);
+    fwrite(buf, 1, len, pw->mux_fp);
+    fflush(pw->mux_fp);
+    if (pw->use_mutex) pthread_mutex_unlock(&pw->mu);
+}
+
 static inline void pcap_flush(pcap_writer_t *pw)
 {
     if (!pw || (!pw->fp && !pw->mux_fp)) return;
