@@ -89,6 +89,29 @@ def check_a9000_firmware_reproducible() -> None:
     print(f"OK  a9000 build_firmware.py --check ({res.stdout.strip()})")
 
 
+def check_mt7925_gpl_rv32_reproducible() -> None:
+    clang = shutil.which("clang", path="/opt/homebrew/opt/llvm/bin") or shutil.which("clang")
+    objcopy = shutil.which("llvm-objcopy", path="/opt/homebrew/opt/llvm/bin") or shutil.which("llvm-objcopy")
+    lld = shutil.which("ld.lld", path="/opt/homebrew/opt/lld@20/bin") or shutil.which("ld.lld")
+    env = os.environ.copy()
+    extra_paths = [p for p in ("/opt/homebrew/opt/llvm/bin", "/opt/homebrew/opt/lld@20/bin") if os.path.isdir(p)]
+    if extra_paths:
+        env["PATH"] = ":".join(extra_paths) + ":" + env.get("PATH", "")
+
+    if not clang or not objcopy or not lld:
+        print("SKIP gpl/mt7925-mt7927/rv32/build_rv32.py --check (RISC-V LLVM toolchain not on PATH)")
+        return
+
+    res = subprocess.run(
+        [sys.executable, "-I", str(ROOT / "gpl/mt7925-mt7927/rv32/build_rv32.py"), "--check"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"build_rv32.py --check failed:\n{res.stdout}\n{res.stderr}"
+    print(f"OK  gpl/mt7925-mt7927/rv32 build_rv32.py --check ({res.stdout.strip()})")
+
+
 def check_capabilities_and_calibration() -> None:
     caps = load_json("spec/capabilities.json")
     cals = load_json("spec/calibration.json")
@@ -155,6 +178,7 @@ def check_license_boundaries() -> None:
 def main() -> int:
     check_a9000_mailbox_contract()
     check_a9000_firmware_reproducible()
+    check_mt7925_gpl_rv32_reproducible()
     check_capabilities_and_calibration()
     check_license_boundaries()
     print("ALL CONTRACT CHECKS PASSED")

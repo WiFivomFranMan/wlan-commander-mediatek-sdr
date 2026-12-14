@@ -12,7 +12,7 @@ This repository was created as a clean, privacy-audited fresh import (no copied 
 | `sensors/mt7925/{wc_mt7925_fft.c,wc_ofdm_demod.{c,h},test_ofdm_demod.c,wc-mt7925-mode}` | Sensor repository `tools/mt7925-sdr/` (commit `8f47280`) | MIT | PCIe MT7925/MT7927 userspace FFT/IQ mux streamer, on-device Clause 17 OFDM demodulator, and mode helper. |
 | `sensors/mt7921/{wideband_live_rx.c,wideband_ofdm_core.h,wideband_ofdm_rx.c,CMakeLists.txt}` | Sensor repository `tools/mt7921-sdr/` (commit `da51437`) | MIT | USB MT7921 wideband live receiver and offline OFDM selftest, linked against `third_party/birriasdr/`. |
 | `sensors/w1700k/{wc_mt7996_fft.c,wc-mt7996-mode}` | Sensor repository `tools/mt7925-sdr/wc_mt7996_fft.c` & `packaging/aps/w1700k/wc-mt7996-mode` (commit `a901c15`) | MIT | Userspace MT7996 FFT/mux streamer and AP mode switcher. Includes `gpl/w1700k/w1700k_sdr.h` solely as the Linux ioctl UAPI header (`GPL-2.0 WITH Linux-syscall-note`). |
-| `gpl/mt7925-mt7927/{driver-experimental.patch,build-native.sh}` | Sensor repository `tools/mt7925-sdr/` | GPL-2.0 | Linux kernel `mt76` PCIe experimental SDR patch and native module build script. Isolated under `gpl/`. |
+| `gpl/mt7925-mt7927/{driver-experimental.patch,build-native.sh,rv32/}` | Sensor repository `tools/mt7925-sdr/` + deterministic RV32I `.S` sources (`rv32/{mt7925_sdr_stub.S,mt7925_pse_pump.S,link.ld,build_rv32.py}`) | GPL-2.0 | Linux kernel `mt76` PCIe experimental SDR patch, native module build script, and deterministic RV32I assembly sources verified byte-for-byte against `wc_nonce_text[]`, `wc25_rv32_pump[]`, and the cmd2->pump branch hook via `build_rv32.py --check`. Isolated under `gpl/`. |
 | `gpl/w1700k/{w1700k_sdr.h,mt7996-sdr-npu-teardown.patch}` | Sensor repository commit `a901c15` | `GPL-2.0 WITH Linux-syscall-note` (`w1700k_sdr.h`), `GPL-2.0` (patch) | Linux UAPI header for `/dev/w1700k-sdr` and `mt7996e` puncturing / `npu_enable` module parameter patch. |
 
 ## Explicitly Excluded
@@ -26,7 +26,7 @@ This repository was created as a clean, privacy-audited fresh import (no copied 
 ## Pre-Public Audit Checklist
 
 Before changing this repository from **private** to **public**:
-1. **Recover/rebuild RV32I source for `gpl/mt7925-mt7927/driver-experimental.patch`**: the patch currently embeds hand-assembled RV32I byte arrays (`wc_nonce_text[]`, `wc25_rv32_pump[]`). Replace them with generated headers built from checked-in C/assembly source (following `firmware/a9000/build_firmware.py`).
+1. **RV32I source for `gpl/mt7925-mt7927/driver-experimental.patch` — RESOLVED**: checked-in GPL-2.0 RV32I assembly sources (`gpl/mt7925-mt7927/rv32/{mt7925_sdr_stub.S,mt7925_pse_pump.S,link.ld}`) and deterministic builder (`build_rv32.py --check`, wired into `tests/test_contracts.py`) verify exact byte-for-byte reproduction of both `wc_nonce_text[]` (1184 B, including PDA LFSR trailer), `wc25_rv32_pump[]` (59 words / 236 B), and the `0x22639063U` runtime branch hook.
 2. **Unify BirriaSDR extensions**: fold PCAPAI's finite-epoch re-arm and final-DMA drain observer into `third_party/birriasdr/` so PCAPAI and sensors pin one canonical copy.
 3. **Shared IQ reference fixtures**: add sanitized, non-lab synthetic or recorded IQ test fixtures verifying parity between PCAPAI's Rust IQ decoder and the on-device C OFDM demodulators.
 4. **Full clean-room & privacy re-audit**: re-run `python3 scripts/privacy-scan.py` and `python3 tests/test_contracts.py` across the full tree.
