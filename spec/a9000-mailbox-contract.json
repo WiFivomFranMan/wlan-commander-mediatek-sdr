@@ -1,0 +1,72 @@
+{
+  "schema": "wlan-commander-mediatek-sdr/a9000-mailbox-contract/1",
+  "revision": 1,
+  "description": "Pins the shared memory layout, boot handshake, mailbox words, command numbers, and cmd 12 rate dividers between firmware/a9000/{sdr_fw.c,link.ld} and the host helper (PCAPAI a9000_sdr_host.c). Any change here requires updating both sides and passing tests/test_contracts.py.",
+  "firmware_files": {
+    "source": "firmware/a9000/sdr_fw.c",
+    "linker_script": "firmware/a9000/link.ld",
+    "entry": "firmware/a9000/entry.S",
+    "header": "firmware/a9000/a9000_fw_image.h"
+  },
+  "memory_map": {
+    "ENTRY_ADDR": "0x0090d000",
+    "ILM_LENGTH": "0x12000",
+    "DLM_ORIGIN": "0x02213000",
+    "DLM_LENGTH": "0x0c000",
+    "MBOX_BASE": "0x02212800",
+    "HOP_TABLE": "0x02212900",
+    "ICAP_SRAM": "0x00418000",
+    "DEFAULT_DST": "0x02220000",
+    "IQ_BUF_B": "0x02224000",
+    "RF_SPI_BASE": "0x7c098000"
+  },
+  "boot_handshake": {
+    "challenge_rol_bits": 7,
+    "challenge_xor": "0x973cf145",
+    "done_magic": "0xd04e25a5",
+    "done_word_index": 9
+  },
+  "mailbox_words": {
+    "0":  { "name": "SEQ", "offset_bytes": 0, "role": "Host increments to submit command" },
+    "1":  { "name": "CMD_OR_CHALLENGE", "offset_bytes": 4, "role": "Boot challenge; then command ID" },
+    "2":  { "name": "ARG0_OR_RESPONSE", "offset_bytes": 8, "role": "Boot challenge response; then command arg0" },
+    "3":  { "name": "ACK_SEQ", "offset_bytes": 12, "role": "Firmware echoes SEQ when command finishes (or starts for cmd 8)" },
+    "4":  { "name": "ARG1_OR_RET0", "offset_bytes": 16, "role": "Command arg1 / return word 0" },
+    "5":  { "name": "ARG2_OR_RET1", "offset_bytes": 20, "role": "Command arg2 / return word 1" },
+    "6":  { "name": "ARG3_OR_RET2", "offset_bytes": 24, "role": "Command arg3 / return word 2" },
+    "7":  { "name": "PROD_IDX", "offset_bytes": 28, "role": "cmd 8 ping-pong producer index" },
+    "8":  { "name": "CONS_IDX_OR_CANCEL", "offset_bytes": 32, "role": "cmd 8 consumer index / cmd 12 non-zero cancel flag" },
+    "9":  { "name": "DONE_MAGIC", "offset_bytes": 36, "role": "Written 0xd04e25a5 once resident firmware is ready" },
+    "10": { "name": "MBOX_BAD14", "offset_bytes": 40, "role": "Cumulative raw14 range violation counter" },
+    "11": { "name": "RESTORE_FAIL_KEY", "offset_bytes": 44, "role": "cmd 9 last mismatched shadow key" },
+    "12": { "name": "RESTORE_FAIL_EXP", "offset_bytes": 48, "role": "cmd 9 expected value" },
+    "13": { "name": "RESTORE_FAIL_GOT", "offset_bytes": 52, "role": "cmd 9 readback value" },
+    "14": { "name": "MBOX_UNLOCKED", "offset_bytes": 56, "role": "Count of tunes whose PLL did not report lock" },
+    "15": { "name": "MBOX_UNLOCKED_MHZ", "offset_bytes": 60, "role": "Frequency in MHz of last unlocked tune" },
+    "16": { "name": "MBOX_LPF", "offset_bytes": 64, "role": "Bit 31 enable | baseband LPF code override" },
+    "20": { "name": "MBOX_TAIL_DRAIN", "offset_bytes": 80, "role": "0xA5000000 | delay_loops for cmd 12 tail drain on USB 2; 0 on USB 3" }
+  },
+  "commands": {
+    "1":  "MMIO_READ",
+    "2":  "MMIO_WRITE",
+    "3":  "RF_TUNE_MHZ",
+    "4":  "ICAP0_INIT",
+    "5":  "ICAP0_CAPTURE_PACK",
+    "6":  "TUNE_AND_CAPTURE",
+    "7":  "RF_SPI_XFER",
+    "8":  "SWEEP_PINGPONG",
+    "9":  "RESTORE_SHADOW_REGS",
+    "12": "BULK_PSE_STREAM"
+  },
+  "cmd12_tail_drain": {
+    "tag_mask": "0xff000000",
+    "tag_value": "0xa5000000",
+    "loops_mask": "0x00ffffff"
+  },
+  "cmd12_rates": [
+    { "rate_code": 0, "sample_rate_msps": 160, "chains": 1, "bytes_per_sample": 4, "d440_low": "0x10", "d448": "0x00110014", "cr10": "0x08000000", "cr12": "0xa8027fff" },
+    { "rate_code": 1, "sample_rate_msps": 80,  "chains": 1, "bytes_per_sample": 4, "d440_low": "0x10", "d448": "0x00120014", "cr10": "0x08000000", "cr12": "0xa8027fff" },
+    { "rate_code": 2, "sample_rate_msps": 40,  "chains": 1, "bytes_per_sample": 4, "d440_low": "0x10", "d448": "0x00130014", "cr10": "0x08000000", "cr12": "0xa8027fff" },
+    { "rate_code": 3, "sample_rate_msps": 20,  "chains": 2, "bytes_per_sample": 8, "d440_low": "0x11", "d448": "0x00230014", "cr10": "0x08010000", "cr12": null }
+  ]
+}

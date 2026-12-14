@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.16)
+project(wc_mt7921_sdr LANGUAGES C)
+include(CTest)
+find_package(Threads REQUIRED)
+find_path(LIBUSB_INCLUDE_DIR libusb.h PATH_SUFFIXES libusb-1.0 REQUIRED)
+find_library(LIBUSB_LIBRARY NAMES usb-1.0 REQUIRED)
+
+set(BIRRIASDR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/birriasdr")
+add_subdirectory("${BIRRIASDR_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/birriasdr")
+
+add_executable(wc-wideband-rx wideband_live_rx.c $<TARGET_OBJECTS:birriasdr_objects>)
+target_compile_features(wc-wideband-rx PRIVATE c_std_11)
+target_compile_options(wc-wideband-rx PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
+target_compile_definitions(wc-wideband-rx PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+target_include_directories(wc-wideband-rx PRIVATE "${BIRRIASDR_DIR}/include" "${BIRRIASDR_DIR}/src" ${LIBUSB_INCLUDE_DIR})
+target_link_libraries(wc-wideband-rx PRIVATE ${LIBUSB_LIBRARY} Threads::Threads m)
+
+add_executable(wc-wideband-offline wideband_ofdm_rx.c)
+target_compile_features(wc-wideband-offline PRIVATE c_std_11)
+target_compile_options(wc-wideband-offline PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(wc-wideband-offline PRIVATE Threads::Threads m)
+
+add_test(NAME ofdm_multi_channel COMMAND wc-wideband-offline --selftest)

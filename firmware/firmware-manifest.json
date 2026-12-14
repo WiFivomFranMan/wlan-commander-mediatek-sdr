@@ -1,0 +1,42 @@
+{
+  "schema": "wlan-commander-mediatek-sdr/firmware-manifest/1",
+  "_comment": "Stock unmodified MediaTek firmware fetched from linux-firmware at a pinned commit and verified by SHA-256. Never commit firmware blobs to git. Do not fetch BT_RAM_CODE_* (unused and can destabilize composite USB adapters).",
+  "linux_firmware_commit": "e981caea6ed33c48d25b7dbf473327dbd01df163",
+  "base_url": "https://gitlab.com/kernel-firmware/linux-firmware/-/raw",
+  "license": {
+    "name": "LICENCE.mediatek",
+    "path": "LICENSES/LICENCE.mediatek",
+    "sha256": "a90d3f66704d85889945fec5525ea77622549da83aced1aac99828383f8f1805",
+    "note": "Permits redistribution of unmodified listed firmware files for use with devices containing MediaTek chipsets."
+  },
+  "files": [
+    {
+      "chip": "mt7921",
+      "adapter": "NETGEAR A8000 / ALFA AWUS036AXML / generic MT7921AU",
+      "role": "patch",
+      "path": "WIFI_MT7961_patch_mcu_1_2_hdr.bin",
+      "sha256": "a276c06c2b772adb50b86639d33c82824ff4c21d617feb78caea74c040b873f6"
+    },
+    {
+      "chip": "mt7921",
+      "adapter": "NETGEAR A8000 / ALFA AWUS036AXML / generic MT7921AU",
+      "role": "ram",
+      "path": "WIFI_RAM_CODE_MT7961_1.bin",
+      "sha256": "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9"
+    },
+    {
+      "chip": "mt7925",
+      "adapter": "NETGEAR Nighthawk A9000 / MT7925E",
+      "role": "patch",
+      "path": "mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin",
+      "sha256": "8eb46014d2a6b4124472eee7476d995008a6f40b1daffef87eb42f30d98699e1"
+    },
+    {
+      "chip": "mt7925",
+      "adapter": "NETGEAR Nighthawk A9000 / MT7925E",
+      "role": "ram",
+      "path": "mt7925/WIFI_RAM_CODE_MT7925_1_1.bin",
+      "sha256": "23ff53b4bb639b30481e2e06bb1688569ad1ba971b897936db539882abfbd120"
+    }
+  ]
+}

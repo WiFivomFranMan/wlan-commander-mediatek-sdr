@@ -1,0 +1,83 @@
+{
+  "schema": "wlan-commander-mediatek-sdr/calibration/1",
+  "revision": 1,
+  "policy": {
+    "no_fixed_fudge_offset": true,
+    "uncalibrated_unit": "dbfs",
+    "levels_dbm_cal_requires_status": "measured",
+    "notes": "Never apply an undocumented fixed offset (such as -15 dB) and label it dBm. Entries with status 'uncalibrated' or 'estimated' MUST NOT set IqFlags.LEVELS_DBM_CAL; consumers report them as dBFS until measured against a reference instrument with provenance."
+  },
+  "entries": [
+    {
+      "id": "mt7925u-a9000-usb-2g",
+      "capability_profile": "mt7925u-usb3-ungated",
+      "chip": "mt7925u",
+      "transport": "usb",
+      "band_ghz": "2.4",
+      "status": "uncalibrated",
+      "offset_db": null,
+      "requires_gain_held": true,
+      "provenance": null
+    },
+    {
+      "id": "mt7925u-a9000-usb-5g",
+      "capability_profile": "mt7925u-usb3-ungated",
+      "chip": "mt7925u",
+      "transport": "usb",
+      "band_ghz": "5",
+      "status": "uncalibrated",
+      "offset_db": null,
+      "requires_gain_held": true,
+      "provenance": null
+    },
+    {
+      "id": "mt7925u-a9000-usb-6g",
+      "capability_profile": "mt7925u-usb3-ungated",
+      "chip": "mt7925u",
+      "transport": "usb",
+      "band_ghz": "6",
+      "status": "uncalibrated",
+      "offset_db": null,
+      "requires_gain_held": true,
+      "provenance": null
+    },
+    {
+      "id": "mt7921au-usb-2g",
+      "capability_profile": "mt7921au-usb3-birriasdr",
+      "chip": "mt7921au",
+      "transport": "usb",
+      "band_ghz": "2.4",
+      "status": "uncalibrated",
+      "offset_db": null,
+      "requires_gain_held": true,
+      "provenance": null
+    },
+    {
+      "id": "mt7925e-pcie-2g-est",
+      "capability_profile": "mt7925e-pcie-gen2",
+      "chip": "mt7925e",
+      "transport": "pcie-gen2",
+      "band_ghz": "2.4",
+      "status": "estimated",
+      "offset_db": -88.3,
+      "requires_gain_held": false,
+      "provenance": {
+        "reference_instrument": "unverified_estimate",
+        "measured_date": null,
+        "unit_id": null,
+        "notes": "Historical wc_mt7925_fft.c estimate; NOT qualified for LEVELS_DBM_CAL."
+      }
+    },
+    {
+      "id": "mt7996-w1700k-all",
+      "capability_profile": "mt7996-w1700k-pcie-ondevice",
+      "chip": "mt7996",
+      "transport": "pcie-ap-internal",
+      "band_ghz": "all",
+      "status": "uncalibrated",
+      "offset_db": null,
+      "requires_gain_held": false,
+      "provenance": null
+    }
+  ]
+}

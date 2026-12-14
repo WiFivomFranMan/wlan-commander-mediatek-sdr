@@ -1,0 +1,2739 @@
+diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c new/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c	2026-12-03 10:20:45.581224120 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c	2026-12-03 10:20:45.582846843 -0600
+@@ -1,8 +1,14 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2023 MediaTek Inc. */
+ 
++#include <linux/completion.h>
++#include <linux/crc32.h>
++#include <linux/ktime.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
+ #include "mt7925.h"
+ #include "mcu.h"
++#include "regs.h"
+ 
+ static int
+ mt7925_reg_set(void *data, u64 val)
+@@ -286,11 +292,757 @@
+ 
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_reset, NULL, mt7925_chip_reset, "%lld\n");
+ 
++/* Lab-only receive trace for the fixed channel-1 PHY ICS profile. */
++#define MT7925_ICS_RECORDS	16
++#define MT7925_ICS_WORDS	256
++#define MT7925_ICS_EVENT_BYTES	1112
++#define MT7925_ICS_WAIT_MS	3600
++
++struct mt7925_ics_burst {
++	struct mt792x_dev *dev;
++	struct completion complete;
++	struct completion first_event;
++	u32 timestamp;
++	unsigned int records;
++	int error;
++	bool accept;
++	bool snapshot_event0;
++	bool first_seen;
++	u64 first_event_ns;
++	u8 data[MT7925_ICS_RECORDS][MT7925_ICS_EVENT_BYTES];
++};
++
++static DEFINE_MUTEX(mt7925_ics_mutex);
++static DEFINE_SPINLOCK(mt7925_ics_rx_lock);
++static struct mt7925_ics_burst *mt7925_ics_active;
++static bool mt7925_ics_stop_failed;
++
++void mt7925_wc_phy_ics_event(struct mt792x_dev *dev, struct sk_buff *skb)
++{
++	const struct mt7925_mcu_rxd *rxd = (const void *)skb->data;
++	const u8 *data = skb->data;
++	struct mt7925_ics_burst *burst;
++	unsigned long flags;
++	u32 index, timestamp;
++
++	if (!mt76_is_mmio(&dev->mt76) || !is_mt7925(&dev->mt76))
++		return;
++
++	/* Ignore other unsolicited spectrum tags. */
++	if (skb->len < 52 || get_unaligned_le16(data + 48) != 2)
++		return;
++
++	spin_lock_irqsave(&mt7925_ics_rx_lock, flags);
++	burst = mt7925_ics_active;
++	if (!burst || burst->dev != dev || !burst->accept || burst->error ||
++	    burst->records == MT7925_ICS_RECORDS)
++		goto out;
++
++	if (skb->len < MT7925_ICS_EVENT_BYTES ||
++	    get_unaligned_le16(data) != MT7925_ICS_EVENT_BYTES ||
++	    le16_to_cpu(rxd->len) != MT7925_ICS_EVENT_BYTES - sizeof(rxd->rxd) ||
++	    rxd->seq || !(rxd->option & MCU_UNI_CMD_EVENT) ||
++	    get_unaligned_le16(data + 50) != 0x428 ||
++	    get_unaligned_le32(data + 52) != 21 ||
++	    get_unaligned_le32(data + 64) != MT7925_ICS_WORDS) {
++		burst->error = -EPROTO;
++		if (burst->snapshot_event0)
++			complete(&burst->first_event);
++		complete(&burst->complete);
++		goto out;
++	}
++
++	index = get_unaligned_le32(data + 56);
++	timestamp = get_unaligned_le32(data + 60);
++	if (!burst->records && index && index < MT7925_ICS_RECORDS)
++		goto out;
++	if (index != burst->records ||
++	    (index && (s32)(timestamp - burst->timestamp) <= 0)) {
++		burst->error = -EILSEQ;
++		if (burst->snapshot_event0)
++			complete(&burst->first_event);
++		complete(&burst->complete);
++		goto out;
++	}
++
++	memcpy(burst->data[burst->records], data, MT7925_ICS_EVENT_BYTES);
++	if (!burst->records && burst->snapshot_event0) {
++		burst->first_seen = true;
++		burst->first_event_ns = ktime_get_ns();
++		complete(&burst->first_event);
++	}
++	burst->timestamp = timestamp;
++	if (++burst->records == MT7925_ICS_RECORDS)
++		complete(&burst->complete);
++out:
++	spin_unlock_irqrestore(&mt7925_ics_rx_lock, flags);
++}
++
++static u32 mt7925_ics_interval_ms = 500;
++static int mt7925_ics_last_width = NL80211_CHAN_WIDTH_20;
++static u32 mt7925_ics_force_rate = 0xff;
++static u32 mt7925_ics_clk_bits = BIT(25) | 0x3840;
++static u32 mt7925_ics_d440 = 0x11;
++
++static int mt7925_ics_control(struct mt792x_dev *dev, bool start)
++{
++	u32 ms = clamp_t(u32, READ_ONCE(mt7925_ics_interval_ms), 20, 1000);
++	/* Reserved prefix, tag 0/length 88, then the PHY ICS controls. */
++	u8 cmd[92] = {
++		[6] = 88,
++		[9] = start,
++		[12] = 1,
++		[16] = 3,
++		[20] = start,
++		[22] = start,
++		[26] = 0,
++		[28] = ms & 0xff,
++		[29] = (ms >> 8) & 0xff,
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7925_WC_PHY_ICS_CMD, cmd,
++				 sizeof(cmd), true);
++}
++
++#define MT7925_RX14_CTRL		0x82023090
++#define MT7925_RX14_HEAD		0x820230b4
++#define MT7925_RX14_COUNT	0x820230b8
++#define MT7925_RX14_ROUTE	0x88009004
++#define MT7925_RX14_CURSOR	0x02230f0c
++#define MT7925_RX14_TRACE	0x83081910
++#define MT7925_RX14_GRANTED	0xff000000
++#define MT7925_RX14_HEAD_FULL	0xffc
++#define MT7925_RX14_ARMED	0x401
++#define MT7925_RX14_TRIGGERED	0x403
++#define MT7925_RX14_GROUP_SIZE	16
++#define MT7925_RX14_DATA_OFFSET	88
++
++DEFINE_SPINLOCK(mt7925_rx14_remap_lock);
++EXPORT_SYMBOL_GPL(mt7925_rx14_remap_lock);
++
++static struct mt792x_dev *mt7925_rx14_pci;
++
++void mt7925_rx14_attach_pci(struct mt792x_dev *dev, bool attach)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&mt7925_rx14_remap_lock, flags);
++	if (attach && !mt7925_rx14_pci)
++		WRITE_ONCE(mt7925_rx14_pci, dev);
++	if (!attach && mt7925_rx14_pci == dev)
++		WRITE_ONCE(mt7925_rx14_pci, NULL);
++	spin_unlock_irqrestore(&mt7925_rx14_remap_lock, flags);
++}
++EXPORT_SYMBOL_GPL(mt7925_rx14_attach_pci);
++
++static bool mt7925_rx14_available(struct mt792x_dev *dev)
++{
++	return READ_ONCE(mt7925_rx14_pci) == dev &&
++	       !strcmp(dev->mphy.hw->wiphy->fw_version, "____000000-20250305133013");
++}
++
++/*
++ * Use the proven aligned L2 page plus in-page offset in BAR0. Keep the
++ * selector and page scoped to one access, under the PCI mapper's lock.
++ */
++static u32 mt7925_rx14_reg(struct mt792x_dev *dev, u32 reg, u32 mask, u32 value)
++{
++	const struct mt76_bus_ops *mmio = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	unsigned long flags;
++	u32 old_selector, old_page, offset, old;
++
++	spin_lock_irqsave(&mt7925_rx14_remap_lock, flags);
++	old_selector = mmio->rr(mdev, MT_HIF_REMAP_L1);
++	old_page = mmio->rr(mdev, MT_HIF_REMAP_L2);
++	mmio->rmw(mdev, MT_HIF_REMAP_L1, MT_HIF_REMAP_L1_MASK,
++		  MT_HIF_REMAP_BASE_L2);
++	mmio->wr(mdev, MT_HIF_REMAP_L2, reg & ~0xfff);
++	mmio->rr(mdev, MT_HIF_REMAP_L1);
++	offset = MT_HIF_REMAP_BASE_L1 + (reg & 0xfff);
++	old = mmio->rr(mdev, offset);
++	if (mask)
++		mmio->wr(mdev, offset, (old & ~mask) | value);
++	mmio->wr(mdev, MT_HIF_REMAP_L2, old_page);
++	mmio->wr(mdev, MT_HIF_REMAP_L1, old_selector);
++	mmio->rr(mdev, MT_HIF_REMAP_L1);
++	spin_unlock_irqrestore(&mt7925_rx14_remap_lock, flags);
++
++	return old;
++}
++
++static u32 mt7925_rx14_read(struct mt792x_dev *dev, u32 reg)
++{
++	return mt7925_rx14_reg(dev, reg, 0, 0);
++}
++
++static void mt7925_rx14_band_snapshot(struct mt792x_dev *dev,
++				      const char *phase)
++{
++	dev_info(dev->mt76.dev,
++		 "PHY ICS RX14 bands %s b0=%08x/%08x/%08x/%08x b1=%08x/%08x/%08x/%08x reader=%08x/%08x\n",
++		 phase,
++		 mt7925_rx14_read(dev, 0x82023090),
++		 mt7925_rx14_read(dev, 0x820230b4),
++		 mt7925_rx14_read(dev, 0x820230a4),
++		 mt7925_rx14_read(dev, 0x820230b8),
++		 mt7925_rx14_read(dev, 0x82024090),
++		 mt7925_rx14_read(dev, 0x820240b4),
++		 mt7925_rx14_read(dev, 0x820240a4),
++		 mt7925_rx14_read(dev, 0x820240b8),
++		 mt7925_rx14_read(dev, 0x02230450),
++		 mt7925_rx14_read(dev, 0x02230454));
++}
++
++static void mt7925_rx14_diag_snapshot(struct mt792x_dev *dev,
++				      const char *phase)
++{
++	dev_info(dev->mt76.dev,
++		 "PHY ICS RX14 diag %s ctrl=%08x head=%08x count=%08x route=%08x cursor=%08x trace=%08x\n",
++		 phase, mt7925_rx14_read(dev, MT7925_RX14_CTRL),
++		 mt7925_rx14_read(dev, MT7925_RX14_HEAD),
++		 mt7925_rx14_read(dev, MT7925_RX14_COUNT),
++		 mt7925_rx14_read(dev, MT7925_RX14_ROUTE),
++		 mt7925_rx14_read(dev, MT7925_RX14_CURSOR),
++		 mt7925_rx14_read(dev, MT7925_RX14_TRACE));
++	dev_info(dev->mt76.dev,
++		 "PHY ICS RX14 diag %s dfe=%08x/%08x/%08x/%08x/%08x/%08x/%08x\n",
++		 phase, mt7925_rx14_read(dev, 0x830ad440),
++		 mt7925_rx14_read(dev, 0x830ad448),
++		 mt7925_rx14_read(dev, 0x830ad44c),
++		 mt7925_rx14_read(dev, 0x830ad458),
++		 mt7925_rx14_read(dev, 0x830add58),
++		 mt7925_rx14_read(dev, 0x830ad460),
++		 mt7925_rx14_read(dev, 0x830ad468));
++	dev_info(dev->mt76.dev,
++		 "PHY ICS RX14 diag %s mux=%08x/%08x/%08x/%08x/%08x/%08x\n",
++		 phase, mt7925_rx14_read(dev, 0x830a1000),
++		 mt7925_rx14_read(dev, 0x830a1004),
++		 mt7925_rx14_read(dev, 0x830a1008),
++		 mt7925_rx14_read(dev, 0x830a3008),
++		 mt7925_rx14_read(dev, 0x83080004),
++		 mt7925_rx14_read(dev, 0x83080008));
++	mt7925_rx14_band_snapshot(dev, phase);
++}
++
++static const struct {
++	u32 reg;
++	u32 mask;
++	u32 value;
++} mt7925_rx14_program[] = {
++	{ MT7925_RX14_TRACE, BIT(6), 0 },
++	{ MT7925_RX14_CTRL, U32_MAX, 0x400 },
++	{ 0x830ad440, 0xff, 0x11 },
++	{ 0x82024090, U32_MAX, 0x400 },
++	{ 0x820e3000, 0x200, 0x100 },
++	{ 0x830add58, 3 << 18, 0 },
++	{ 0x830ad460, BIT(1), BIT(1) },
++	{ 0x830ad468, U32_MAX, 0x100 },
++	{ 0x830ad448, U32_MAX, 0x00230014 },
++	{ 0x830a3008, 0x00600000, 0 },
++	{ 0x830a1000, U32_MAX, 0x04090100 },
++	{ 0x830a1004, 0x3ff, 0x10 },
++	{ 0x830a1008, U32_MAX, 0 },
++	{ 0x83080004, BIT(25), BIT(25) },
++	{ 0x83080008, BIT(25), BIT(25) },
++	{ MT7925_RX14_CTRL, U32_MAX, 0 },
++	{ MT7925_RX14_CTRL, U32_MAX, 0x400 },
++	{ MT7925_RX14_CTRL + 0x20, U32_MAX, 0 },
++	{ MT7925_RX14_CTRL + 8, U32_MAX, 0 },
++	{ MT7925_RX14_CTRL + 0xc, U32_MAX, 0xffc },
++	{ MT7925_RX14_CTRL + 0x14, U32_MAX, 0x400 },
++	{ MT7925_RX14_COUNT, U32_MAX, 0 },
++	{ MT7925_RX14_CTRL, U32_MAX, MT7925_RX14_ARMED },
++	{ MT7925_RX14_CTRL, U32_MAX, 0x403 },
++};
++
++struct mt7925_rx14_saved {
++	u32 prior[ARRAY_SIZE(mt7925_rx14_program)];
++	u32 band1_ctrl;
++	u32 band1_head;
++	bool ready;
++};
++
++static int mt7925_rx14_save(struct mt792x_dev *dev,
++			    struct mt7925_rx14_saved *saved)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(mt7925_rx14_program); i++) {
++		u32 reg = mt7925_rx14_program[i].reg;
++
++		if (reg == MT7925_RX14_CTRL && i != 1)
++			continue;
++
++		saved->prior[i] = mt7925_rx14_read(dev, reg);
++		if (saved->prior[i] == U32_MAX)
++			return -EIO;
++	}
++
++	/* UNI49 Start also triggers band1; preserve its exact idle state. */
++	saved->band1_ctrl = mt7925_rx14_read(dev, 0x82024090);
++	saved->band1_head = mt7925_rx14_read(dev, 0x820240b4);
++	if (saved->band1_ctrl == U32_MAX || saved->band1_head == U32_MAX)
++		return -EIO;
++	if (saved->band1_ctrl != 0x400 || saved->band1_head) {
++		dev_info(dev->mt76.dev,
++			 "PHY ICS RX14 resetting dirty band1: ctrl=%08x head=%08x\n",
++			 saved->band1_ctrl, saved->band1_head);
++		mt7925_rx14_reg(dev, 0x82024090, BIT(1), 0);
++		mt7925_rx14_reg(dev, 0x82024090, U32_MAX, 0);
++		mt7925_rx14_reg(dev, 0x82024090, U32_MAX, 0x400);
++		saved->band1_ctrl = 0x400;
++		saved->band1_head = 0;
++	}
++
++	/* Verify the true idle state before letting firmware arm the exporter. */
++	if (saved->prior[0] || saved->prior[1] != 0x400) {
++		dev_warn(dev->mt76.dev, "PHY ICS RX14 not idle: trace=%#x ctrl=%#x\n",
++			 saved->prior[0], saved->prior[1]);
++		return -EBUSY;
++	}
++
++	saved->ready = true;
++	return 0;
++}
++
++static int mt7925_rx14_capture(struct mt792x_dev *dev, unsigned long target)
++{
++	unsigned long deadline = target + msecs_to_jiffies(200);
++	unsigned long settle;
++	bool aborted = false;
++	unsigned int i;
++	u32 ctrl, route, cursor, trace, head;
++
++	/* The synchronous Start ACK usually arrives after firmware triggered. */
++	mt7925_rx14_band_snapshot(dev, "start-ack");
++	ctrl = mt7925_rx14_read(dev, MT7925_RX14_CTRL);
++	if (ctrl == 0x403) {
++		route = mt7925_rx14_read(dev, MT7925_RX14_ROUTE);
++		cursor = mt7925_rx14_read(dev, MT7925_RX14_CURSOR);
++		trace = mt7925_rx14_read(dev, MT7925_RX14_TRACE);
++		head = mt7925_rx14_read(dev, MT7925_RX14_HEAD);
++		if (route != MT7925_RX14_GRANTED || cursor)
++			return -EPROTO;
++		mt7925_rx14_reg(dev, MT7925_RX14_TRACE, BIT(6), 0);
++		mt7925_rx14_reg(dev, MT7925_RX14_CTRL, U32_MAX, 0x400);
++		mt7925_rx14_reg(dev, 0x82024090, U32_MAX, 0x400);
++		dev_info(dev->mt76.dev,
++			 "PHY ICS RX14 ACK abort head=%08x trace=%08x\n", head, trace);
++		aborted = true;
++	}
++	/* Keep the original armed-grant path for a Start that returns early. */
++	while (!aborted) {
++		if (time_after_eq(jiffies, deadline)) {
++			dev_warn(dev->mt76.dev,
++				 "PHY ICS RX14 grant timeout route=%08x head=%08x ctrl=%08x cursor=%08x trace=%08x\n",
++				 mt7925_rx14_read(dev, MT7925_RX14_ROUTE),
++				 mt7925_rx14_read(dev, MT7925_RX14_HEAD),
++				 mt7925_rx14_read(dev, MT7925_RX14_CTRL),
++				 mt7925_rx14_read(dev, MT7925_RX14_CURSOR),
++				 mt7925_rx14_read(dev, MT7925_RX14_TRACE));
++			return -ETIMEDOUT;
++		}
++		if (mt7925_rx14_read(dev, MT7925_RX14_ROUTE) == MT7925_RX14_GRANTED &&
++		    mt7925_rx14_read(dev, MT7925_RX14_HEAD) == MT7925_RX14_HEAD_FULL &&
++		    mt7925_rx14_read(dev, MT7925_RX14_CTRL) == MT7925_RX14_ARMED &&
++		    !mt7925_rx14_read(dev, MT7925_RX14_CURSOR) &&
++		    mt7925_rx14_read(dev, MT7925_RX14_TRACE) == BIT(6))
++			break;
++		usleep_range(2000, 2500);
++	}
++
++	if (!aborted)
++		mt7925_rx14_reg(dev, MT7925_RX14_TRACE, BIT(6), 0);
++	settle = jiffies + msecs_to_jiffies(10);
++	if (time_before(settle, target))
++		settle = target;
++	if (time_before(jiffies, settle))
++		schedule_timeout_uninterruptible(settle - jiffies);
++	if (mt7925_rx14_read(dev, MT7925_RX14_ROUTE) != MT7925_RX14_GRANTED ||
++	    (!aborted &&
++	     mt7925_rx14_read(dev, MT7925_RX14_HEAD) != MT7925_RX14_HEAD_FULL) ||
++	    mt7925_rx14_read(dev, MT7925_RX14_CTRL) !=
++		(aborted ? 0x400 : MT7925_RX14_ARMED) ||
++	    mt7925_rx14_read(dev, MT7925_RX14_CURSOR) ||
++	    mt7925_rx14_read(dev, MT7925_RX14_TRACE))
++		return -EPROTO;
++	if (aborted) {
++		head = mt7925_rx14_read(dev, MT7925_RX14_HEAD);
++		usleep_range(2000, 2500);
++		if (mt7925_rx14_read(dev, MT7925_RX14_HEAD) != head)
++			return -EPROTO;
++	}
++
++	dev_info(dev->mt76.dev, "PHY ICS RX14 fw_icap 90=%08x 94=%08x 98=%08x 9c=%08x a0=%08x a4=%08x b0=%08x b8=%08x c0=%08x\n",
++		 mt7925_rx14_read(dev, 0x82023090), mt7925_rx14_read(dev, 0x82023094),
++		 mt7925_rx14_read(dev, 0x82023098), mt7925_rx14_read(dev, 0x8202309c),
++		 mt7925_rx14_read(dev, 0x820230a0), mt7925_rx14_read(dev, 0x820230a4),
++		 mt7925_rx14_read(dev, 0x820230b0), mt7925_rx14_read(dev, 0x820230b8),
++		 mt7925_rx14_read(dev, 0x820230c0));
++	for (i = 0; i < ARRAY_SIZE(mt7925_rx14_program); i++) {
++		u32 val = mt7925_rx14_program[i].value;
++		if (mt7925_rx14_program[i].reg == 0x830ad440) {
++			mt7925_rx14_reg(dev, 0x830ad440, U32_MAX, mt7925_ics_d440);
++			continue;
++		}
++		if (mt7925_rx14_program[i].reg == 0x830ad448) {
++			u32 rate0 = 3; /* 40 Msps (20 MHz) */
++			if (mt7925_ics_force_rate <= 3)
++				rate0 = mt7925_ics_force_rate;
++			else if (mt7925_ics_last_width == NL80211_CHAN_WIDTH_40)
++				rate0 = 2; /* 80 Msps */
++			else if (mt7925_ics_last_width == NL80211_CHAN_WIDTH_80)
++				rate0 = 1; /* 160 Msps */
++			else if (mt7925_ics_last_width == NL80211_CHAN_WIDTH_160)
++				rate0 = 0; /* 320 Msps */
++			val = 0x00200014 | (rate0 << 16);
++		}
++		if (mt7925_rx14_program[i].reg == 0x83080004 ||
++		    mt7925_rx14_program[i].reg == 0x83080008) {
++			mt7925_rx14_reg(dev, mt7925_rx14_program[i].reg,
++					mt7925_ics_clk_bits, mt7925_ics_clk_bits);
++			continue;
++		}
++		mt7925_rx14_reg(dev, mt7925_rx14_program[i].reg,
++				mt7925_rx14_program[i].mask, val);
++	}
++	usleep_range(3000, 3500);
++	dev_info(dev->mt76.dev, "PHY ICS RX14 icap_st bc=%08x c0=%08x r00=%08x r04=%08x r08=%08x r24=%08x r28=%08x\n",
++		 mt7925_rx14_read(dev, 0x820230bc),
++		 mt7925_rx14_read(dev, 0x820230c0),
++		 mt7925_rx14_read(dev, 0x88009000),
++		 mt7925_rx14_read(dev, 0x88009004),
++		 mt7925_rx14_read(dev, 0x88009008),
++		 mt7925_rx14_read(dev, 0x88009024),
++		 mt7925_rx14_read(dev, 0x88009028));
++	if (mt7925_rx14_read(dev, MT7925_RX14_CTRL) != MT7925_RX14_ARMED ||
++	    mt7925_rx14_read(dev, MT7925_RX14_HEAD) != MT7925_RX14_HEAD_FULL ||
++	    mt7925_rx14_read(dev, MT7925_RX14_COUNT) != 0x400 ||
++	    mt7925_rx14_read(dev, MT7925_RX14_ROUTE) != MT7925_RX14_GRANTED ||
++	    mt7925_rx14_read(dev, MT7925_RX14_CURSOR) ||
++	    mt7925_rx14_read(dev, MT7925_RX14_TRACE))
++		return -EPROTO;
++
++	mt7925_rx14_diag_snapshot(dev, "post-trigger");
++	return 0;
++}
++
++static int mt7925_rx14_restore(struct mt792x_dev *dev,
++			       const struct mt7925_rx14_saved *saved)
++{
++	int i, ret = 0;
++
++	if (!saved->ready)
++		return 0;
++
++	/* Restore the pre-Start ICAP control value after the other registers. */
++	for (i = ARRAY_SIZE(mt7925_rx14_program) - 1; i >= 0; i--) {
++		u32 reg = mt7925_rx14_program[i].reg;
++
++		if (reg == MT7925_RX14_CTRL)
++			continue;
++
++		mt7925_rx14_reg(dev, reg, U32_MAX, saved->prior[i]);
++		if (reg != MT7925_RX14_COUNT &&
++		    mt7925_rx14_read(dev, reg) != saved->prior[i])
++			ret = -EIO;
++	}
++	mt7925_rx14_reg(dev, MT7925_RX14_CTRL, U32_MAX, saved->prior[1]);
++	if (mt7925_rx14_read(dev, MT7925_RX14_CTRL) != saved->prior[1])
++		ret = -EIO;
++
++	/* The stock Stop path can leave band1 triggered at 0x403. Pulse
++	 * its sourced reset bit low then high, as in the band0 preamble.
++	 */
++	mt7925_rx14_reg(dev, 0x82024090, BIT(1), 0);
++	mt7925_rx14_reg(dev, 0x82024090, U32_MAX, 0);
++	dev_info(dev->mt76.dev, "PHY ICS RX14 band1 reset-low head=%08x\n",
++		 mt7925_rx14_read(dev, 0x820240b4));
++	mt7925_rx14_reg(dev, 0x82024090, U32_MAX, saved->band1_ctrl);
++	if (mt7925_rx14_read(dev, 0x82024090) != saved->band1_ctrl)
++		ret = -EIO;
++	usleep_range(2000, 2500);
++	if (mt7925_rx14_read(dev, MT7925_RX14_CTRL) != saved->prior[1] ||
++	    mt7925_rx14_read(dev, 0x82024090) != saved->band1_ctrl ||
++	    mt7925_rx14_read(dev, 0x820240b4) != saved->band1_head)
++		ret = -EIO;
++
++	return ret;
++}
++
++static int mt7925_rx14_validate(const struct mt7925_ics_burst *burst)
++{
++	unsigned int i, n, bad = 0;
++	u32 any_samples = 0;
++
++	for (i = 0; i < MT7925_ICS_RECORDS; i++) {
++		const u8 *data = burst->data[i] + MT7925_RX14_DATA_OFFSET;
++
++		for (n = 0; n < MT7925_ICS_WORDS / 4; n++, data += MT7925_RX14_GROUP_SIZE) {
++			u32 w0 = get_unaligned_le32(data);
++			u32 w1 = get_unaligned_le32(data + 4);
++			u32 w2 = get_unaligned_le32(data + 8);
++			u32 w3 = get_unaligned_le32(data + 12);
++
++			if (w0 || w2 || ((w1 | w3) & 0xc000c000)) {
++				if (!bad)
++					dev_info(burst->dev->mt76.dev,
++						 "PHY ICS RX14 first bad ev=%u grp=%u %08x/%08x/%08x/%08x\n",
++						 i, n, w0, w1, w2, w3);
++				bad++;
++			}
++			any_samples |= w0 | w1 | w2 | w3;
++		}
++	}
++
++	dev_info(burst->dev->mt76.dev, "PHY ICS RX14 validate bad=%u/1024\n", bad);
++	return any_samples ? 0 : -ENODATA;
++}
++
++struct mt7925_ics_channel {
++	unsigned int monitor_count;
++	int center_freq;
++	int width;
++};
++
++static void mt7925_ics_monitor_channel(void *data, u8 *mac,
++				       struct ieee80211_vif *vif)
++{
++	struct mt7925_ics_channel *channel = data;
++	const struct ieee80211_chanctx_conf *ctx;
++
++	if (vif->type != NL80211_IFTYPE_MONITOR)
++		return;
++
++	channel->monitor_count++;
++	ctx = rcu_dereference(vif->bss_conf.chanctx_conf);
++	if (ctx && ctx->def.chan) {
++		channel->center_freq = ctx->def.chan->center_freq;
++		channel->width = ctx->def.width;
++	}
++}
++
++static int mt7925_ics_check_channel(struct mt792x_dev *dev)
++{
++	struct ieee80211_hw *hw = dev->mphy.hw;
++	struct mt7925_ics_channel channel = {};
++	unsigned long state = READ_ONCE(dev->mphy.state);
++
++	if (!(state & BIT(MT76_STATE_RUNNING)) ||
++	    (state & (BIT(MT76_REMOVED) | BIT(MT76_RESET) |
++		      BIT(MT76_MCU_RESET) | BIT(MT76_STATE_SUSPEND) |
++		      BIT(MT76_SCANNING) | BIT(MT76_HW_SCANNING) |
++		      BIT(MT76_HW_SCHED_SCANNING) | BIT(MT76_STATE_ROC)))) {
++		dev_warn(dev->mt76.dev, "PHY ICS blocked by radio state %#lx\n",
++			 state);
++		return -EOPNOTSUPP;
++	}
++
++	ieee80211_iterate_active_interfaces_atomic(hw,
++						   IEEE80211_IFACE_SKIP_SDATA_NOT_IN_DRIVER,
++						   mt7925_ics_monitor_channel, &channel);
++	if (channel.monitor_count != 1) {
++		dev_warn(dev->mt76.dev, "PHY ICS needs one active monitor, found %u\n",
++			 channel.monitor_count);
++		return -EOPNOTSUPP;
++	}
++	if (!channel.center_freq) {
++		dev_warn(dev->mt76.dev, "PHY ICS active monitor has no channel context\n");
++		return -EOPNOTSUPP;
++	}
++	mt7925_ics_last_width = channel.width;
++	return 0;
++}
++
++static int mt7925_ics_get_burst(struct mt792x_dev *dev,
++				struct mt7925_ics_burst *burst, bool rx14)
++{
++	struct wiphy *wiphy = dev->mphy.hw->wiphy;
++	struct mt7925_rx14_saved saved = {};
++	unsigned long flags, target, start_jiffies, deadline, remaining;
++	int ret, stop, restore;
++
++	if (!mutex_trylock(&mt7925_ics_mutex))
++		return -EBUSY;
++
++	/*
++	 * Keep the monitor channel stable during the burst. Use trylock
++	 * because wiphy unregister removes this debugfs file under the lock.
++	 */
++	if (!mutex_trylock(&wiphy->mtx)) {
++		mutex_unlock(&mt7925_ics_mutex);
++		return -EBUSY;
++	}
++
++	mt792x_mutex_acquire(dev);
++	if (mt7925_ics_stop_failed) {
++		ret = -EIO;
++		goto unlock;
++	}
++	ret = mt7925_ics_check_channel(dev);
++	if (ret)
++		goto unlock;
++	if (rx14) {
++		if (!mt7925_rx14_available(dev)) {
++			ret = -EOPNOTSUPP;
++			goto unlock;
++		}
++
++		ret = mt7925_rx14_save(dev, &saved);
++		if (ret)
++			goto unlock;
++	}
++
++	init_completion(&burst->complete);
++	init_completion(&burst->first_event);
++	burst->dev = dev;
++	burst->accept = !rx14;
++	burst->snapshot_event0 = rx14;
++	spin_lock_irqsave(&mt7925_ics_rx_lock, flags);
++	mt7925_ics_active = burst;
++	spin_unlock_irqrestore(&mt7925_ics_rx_lock, flags);
++
++	start_jiffies = jiffies;
++	target = start_jiffies + msecs_to_jiffies(clamp_t(u32, READ_ONCE(mt7925_ics_interval_ms), 20, 1000) / 2);
++	ret = mt7925_ics_control(dev, true);
++	if (!ret && rx14) {
++		ret = mt7925_rx14_capture(dev, target);
++		spin_lock_irqsave(&mt7925_ics_rx_lock, flags);
++		burst->accept = !ret;
++		spin_unlock_irqrestore(&mt7925_ics_rx_lock, flags);
++		if (ret)
++			dev_warn(dev->mt76.dev, "PHY ICS RX14 trigger failed: %d\n", ret);
++	}
++	deadline = jiffies + msecs_to_jiffies(MT7925_ICS_WAIT_MS);
++	if (!ret && rx14) {
++		wait_for_completion_timeout(&burst->first_event,
++					    msecs_to_jiffies(MT7925_ICS_WAIT_MS));
++		if (burst->first_seen) {
++			dev_info(dev->mt76.dev,
++				 "PHY ICS RX14 event0 host_ns=%llu fw_ts=%08x\n",
++				 (unsigned long long)burst->first_event_ns,
++				 get_unaligned_le32(burst->data[0] + 60));
++			mt7925_rx14_diag_snapshot(dev, "event0");
++		}
++	}
++	remaining = time_before(jiffies, deadline) ? deadline - jiffies : 1;
++	if (!ret && !wait_for_completion_timeout(&burst->complete, remaining))
++		ret = -ETIMEDOUT;
++
++	spin_lock_irqsave(&mt7925_ics_rx_lock, flags);
++	mt7925_ics_active = NULL;
++	spin_unlock_irqrestore(&mt7925_ics_rx_lock, flags);
++	if (rx14) {
++		mt7925_rx14_diag_snapshot(dev, "pre-stop");
++		if (burst->records)
++			dev_info(dev->mt76.dev,
++				 "PHY ICS RX14 event0 crc=%08x fw_ts=%08x\n",
++				 crc32_le(0, burst->data[0] + MT7925_RX14_DATA_OFFSET,
++					  MT7925_ICS_WORDS * sizeof(u32)),
++				 get_unaligned_le32(burst->data[0] + 60));
++	}
++
++	/* A lost Start acknowledgment can still leave the firmware armed. */
++	stop = mt7925_ics_control(dev, false);
++	if (rx14)
++		mt7925_rx14_band_snapshot(dev, "post-stop");
++	restore = mt7925_rx14_restore(dev, &saved);
++	if (rx14)
++		mt7925_rx14_band_snapshot(dev, "post-restore");
++	if (stop || restore)
++		mt7925_ics_stop_failed = true;
++	ret = restore ?: stop ?: ret ?: burst->error;
++	if (!ret && rx14)
++		ret = mt7925_rx14_validate(burst);
++	if (ret)
++		dev_warn(dev->mt76.dev,
++			 "PHY ICS burst failed (%u/%u, rc %d, stop %d, restore %d)\n",
++			 burst->records, MT7925_ICS_RECORDS, ret, stop, restore);
++
++unlock:
++	mt792x_mutex_release(dev);
++	wiphy_unlock(wiphy);
++	mutex_unlock(&mt7925_ics_mutex);
++	return ret;
++}
++
++static int mt7925_ics_open_burst(struct inode *inode, struct file *file,
++				 bool rx14)
++{
++	struct mt7925_ics_burst *burst;
++	int ret;
++
++	burst = kvzalloc_obj(*burst);
++	if (!burst)
++		return -ENOMEM;
++
++	ret = mt7925_ics_get_burst(inode->i_private, burst, rx14);
++	if (ret) {
++		kvfree(burst);
++		return ret;
++	}
++
++	file->private_data = burst;
++	return nonseekable_open(inode, file);
++}
++
++static int mt7925_ics_open(struct inode *inode, struct file *file)
++{
++	return mt7925_ics_open_burst(inode, file, false);
++}
++
++static int mt7925_rx14_open(struct inode *inode, struct file *file)
++{
++	return mt7925_ics_open_burst(inode, file, true);
++}
++
++static ssize_t mt7925_ics_read(struct file *file, char __user *buf,
++			       size_t count, loff_t *pos)
++{
++	const struct mt7925_ics_burst *burst = file->private_data;
++
++	return simple_read_from_buffer(buf, count, pos, burst->data,
++				       sizeof(burst->data));
++}
++
++static int mt7925_ics_release(struct inode *inode, struct file *file)
++{
++	kvfree(file->private_data);
++	return 0;
++}
++
++static const struct file_operations mt7925_ics_fops = {
++	.owner = THIS_MODULE,
++	.open = mt7925_ics_open,
++	.read = mt7925_ics_read,
++	.release = mt7925_ics_release,
++};
++
++static const struct file_operations mt7925_rx14_fops = {
++	.owner = THIS_MODULE,
++	.open = mt7925_rx14_open,
++	.read = mt7925_ics_read,
++	.release = mt7925_ics_release,
++};
++
+ int mt7925_init_debugfs(struct mt792x_dev *dev)
+ {
+ 	struct dentry *dir;
+ 
+ 	dir = mt76_register_debugfs_fops(&dev->mphy, &fops_regval);
++	if (mt76_is_mmio(&dev->mt76) && is_mt7925(&dev->mt76))
++		debugfs_create_file("wc_phy_ics_burst", 0400, dir, dev,
++				    &mt7925_ics_fops);
++	if (mt7925_rx14_available(dev))
++		debugfs_create_file("wc_phy_ics_rx14", 0400, dir, dev,
++				    &mt7925_rx14_fops);
++	if (mt7925_rx14_available(dev))
++		debugfs_create_u32("wc_phy_ics_ms", 0600, dir,
++				   &mt7925_ics_interval_ms);
++		debugfs_create_u32("wc_phy_ics_rate", 0600, dir, &mt7925_ics_force_rate);
++		debugfs_create_x32("wc_phy_ics_clk", 0600, dir, &mt7925_ics_clk_bits);
++		debugfs_create_x32("wc_phy_ics_d440", 0600, dir, &mt7925_ics_d440);
+ 
+ 	if (mt76_is_mmio(&dev->mt76))
+ 		debugfs_create_devm_seqfile(dev->mt76.dev, "xmit-queues",
+diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/init.c new/drivers/net/wireless/mediatek/mt76/mt7925/init.c
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/init.c	2026-12-03 10:20:45.584133491 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/init.c	2026-12-03 10:20:45.585392618 -0600
+@@ -143,7 +143,7 @@
+ 		}
+ 
+ 		ret = __mt7925_init_hardware(dev);
+-		if (!ret)
++		if (!ret || ret == 1)
+ 			break;
+ 
+ 		if (atomic_read(&dev->mt76.bus_hung))
+@@ -157,7 +157,7 @@
+ 		return ret;
+ 	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int mt7925_init_nan_cap(struct mt76_dev *mdev)
+diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c	2026-12-03 10:20:45.586212940 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c	2026-12-03 10:20:45.587132247 -0600
+@@ -700,6 +700,9 @@
+ 	case MCU_UNI_EVENT_RSSI_MONITOR:
+ 		mt7925_mcu_rssi_monitor_event(dev, skb);
+ 		break;
++	case MT7925_WC_PHY_ICS_EID:
++		mt7925_wc_phy_ics_event(dev, skb);
++		break;
+ 	case MCU_UNI_EVENT_COREDUMP:
+ 		dev->fw_assert = true;
+ 		mt76_connac_mcu_coredump_event(&dev->mt76, skb, &dev->coredump);
+diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h	2026-12-03 10:20:45.588763965 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h	2026-12-03 10:20:45.590108721 -0600
+@@ -762,4 +762,11 @@
+ int
+ mt7925_mcu_uni_bss_bcnft(struct mt792x_dev *dev,
+ 			 struct ieee80211_bss_conf *link_conf, bool enable);
++
++#define MT7925_WC_PHY_ICS_EID	0x30
++#define MT7925_WC_PHY_ICS_CMD	(__MCU_CMD_FIELD_UNI | __MCU_CMD_FIELD_WM | 0x49)
++
++extern spinlock_t mt7925_rx14_remap_lock;
++void mt7925_wc_phy_ics_event(struct mt792x_dev *dev, struct sk_buff *skb);
++void mt7925_rx14_attach_pci(struct mt792x_dev *dev, bool attach);
+ #endif
+diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-03 10:20:45.591406190 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-03 10:20:45.592602911 -0600
+@@ -11,6 +11,9 @@
+ #include "regd.h"
+ #include "../dma.h"
+ 
++bool mt7925e_wc_is_sdr_mode(void);
++void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev);
++
+ static const struct pci_device_id mt7925_pci_device_table[] = {
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7925),
+ 		.driver_data = (kernel_ulong_t)MT7925_FIRMWARE_WM },
+@@ -295,25 +298,39 @@
+ static u32 mt7925_rr(struct mt76_dev *mdev, u32 offset)
+ {
+ 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+-	u32 addr = __mt7925_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr, val;
+ 
+-	return dev->bus_ops->rr(mdev, addr);
++	spin_lock_irqsave(&mt7925_rx14_remap_lock, flags);
++	addr = __mt7925_reg_addr(dev, offset);
++	val = dev->bus_ops->rr(mdev, addr);
++	spin_unlock_irqrestore(&mt7925_rx14_remap_lock, flags);
++	return val;
+ }
+ 
+ static void mt7925_wr(struct mt76_dev *mdev, u32 offset, u32 val)
+ {
+ 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+-	u32 addr = __mt7925_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr;
+ 
++	spin_lock_irqsave(&mt7925_rx14_remap_lock, flags);
++	addr = __mt7925_reg_addr(dev, offset);
+ 	dev->bus_ops->wr(mdev, addr, val);
++	spin_unlock_irqrestore(&mt7925_rx14_remap_lock, flags);
+ }
+ 
+ static u32 mt7925_rmw(struct mt76_dev *mdev, u32 offset, u32 mask, u32 val)
+ {
+ 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+-	u32 addr = __mt7925_reg_addr(dev, offset);
++	unsigned long flags;
++	u32 addr, ret;
+ 
+-	return dev->bus_ops->rmw(mdev, addr, mask, val);
++	spin_lock_irqsave(&mt7925_rx14_remap_lock, flags);
++	addr = __mt7925_reg_addr(dev, offset);
++	ret = dev->bus_ops->rmw(mdev, addr, mask, val);
++	spin_unlock_irqrestore(&mt7925_rx14_remap_lock, flags);
++	return ret;
+ }
+ 
+ static const struct mt792x_dma_layout mt7925_dma_layout = {
+@@ -702,9 +719,12 @@
+ 	if (ret)
+ 		goto err_free_irq;
+ 
++	mt7925_rx14_attach_pci(dev, true);
+ 	ret = mt7925_register_device(dev);
+-	if (ret)
++	if (ret) {
++		mt7925_rx14_attach_pci(dev, false);
+ 		goto err_free_dma;
++	}
+ 
+ 	return 0;
+ 
+@@ -726,7 +746,15 @@
+ 	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+ 
+ 	set_bit(MT76_REMOVED, &mdev->phy.state);
+-	mt7925e_unregister_device(dev);
++	mt7925e_wc_sdr_cleanup(dev);
++	if (mt7925e_wc_is_sdr_mode()) {
++		mt792x_dma_cleanup(dev);
++		mt792x_wfsys_reset(dev);
++		tasklet_disable(&dev->mt76.irq_tasklet);
++	} else {
++		mt7925_rx14_attach_pci(dev, false);
++		mt7925e_unregister_device(dev);
++	}
+ 	devm_free_irq(&pdev->dev, pdev->irq, dev);
+ 	mt76_free_device(&dev->mt76);
+ 	pci_free_irq_vectors(pdev);
+diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c	2026-12-03 10:20:45.593801305 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c	2026-12-03 10:20:45.594528315 -0600
+@@ -1,7 +1,14 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2023 MediaTek Inc. */
+ 
+-#include "mt7925.h"
++#include <linux/delay.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/pci.h>
++#include <linux/debugfs.h>
++#include <linux/random.h>
++#include <linux/vmalloc.h>
++#include "mt7925.h" 
+ #include "mcu.h"
+ 
+ static int
+@@ -24,6 +31,1718 @@
+ 	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
+ }
+ 
++
++#define WC_NONCE_ENTRY 0x0090d000
++#define WC_NONCE_MAILBOX 0x02212800
++#define WC_NONCE_MAGIC 0x4e4f4e43
++#define WC_NONCE_DONE 0xd04e25a5
++
++static int wc_nonce_trial;
++static u32 wc_needle;
++module_param_named(wc_needle, wc_needle, uint, 0400);
++module_param_named(wc_nonce_trial, wc_nonce_trial, int, 0400);
++MODULE_PARM_DESC(wc_nonce_trial, "1=with ROM patch, 2=without ROM patch");
++
++/* 80 bytes (16-byte aligned!) RV32I nonce fixture at 0x0090d000 */
++static const u8 wc_nonce_text[] = {
++	0xb7, 0x32, 0x21, 0x02, 0x93, 0x82, 0x02, 0x80, 0x37, 0x93, 0x00, 0x88, 0x13, 0x03, 0x43, 0x02, 0xb7, 0x03, 0x00, 0x02, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x93, 0x00, 0x88, 0x13, 0x03, 0x83, 0x02, 0xb7, 0x03, 0x00, 0x00, 0x93, 0x83, 0x03, 0x40, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x04, 0x7c, 0x13, 0x03, 0x03, 0x02, 0xb7, 0x43, 0x03, 0x28, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x03, 0x03, 0x81, 0xb7, 0x03, 0x08, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x03, 0x03, 0x81, 0x13, 0x03, 0x43, 0x00, 0xb7, 0x13, 0x2d, 0x00, 0x93, 0x83, 0x33, 0x34, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x0a, 0x83, 0xb7, 0x23, 0x21, 0x80, 0x93, 0x83, 0x83, 0x03, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x03, 0x08, 0x83, 0xb7, 0x03, 0x02, 0x02, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x13, 0x08, 0x83, 0xb7, 0x03, 0x00, 0xa3, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x43, 0x02, 0x82, 0x13, 0x03, 0x03, 0x09, 0xb7, 0x03, 0x00, 0x00, 0x93, 0x83, 0x03, 0x40, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0xd3, 0x0a, 0x83, 0x13, 0x03, 0x83, 0x46, 0xb7, 0x03, 0x00, 0x00, 0x93, 0x83, 0x03, 0x10, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0xd3, 0x0a, 0x83, 0x13, 0x03, 0x83, 0x44, 0xb7, 0x03, 0x20, 0x00, 0x93, 0x83, 0x43, 0x01, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x13, 0x0a, 0x83, 0xb7, 0x03, 0x09, 0x04, 0x93, 0x83, 0x03, 0x10, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x13, 0x0a, 0x83, 0x13, 0x03, 0x83, 0x00, 0xb7, 0x03, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x23, 0x08, 0x83, 0x13, 0x03, 0x03, 0x91, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0xf4, 0xfb, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0xd3, 0x0a, 0x83, 0x13, 0x03, 0x03, 0x44, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0x04, 0xf0, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0x14, 0x01, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x0e, 0x82, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0xf4, 0xdf, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0xe3, 0x0a, 0x83, 0x13, 0x03, 0x83, 0xd5, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0xf4, 0xff, 0x93, 0x84, 0xf4, 0xff, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0xd3, 0x0a, 0x83, 0x13, 0x03, 0x03, 0x46, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0xd4, 0xff, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0x24, 0x00, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x0a, 0x83, 0x13, 0x03, 0x83, 0x00, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0xa0, 0xff, 0x93, 0x84, 0xf4, 0xff, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x13, 0x0a, 0x83, 0x13, 0x03, 0x43, 0x00, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0x04, 0xc0, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x00, 0x93, 0x84, 0x04, 0x01, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x03, 0x08, 0x83, 0x13, 0x03, 0x43, 0x00, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0xfe, 0x93, 0x84, 0xf4, 0xff, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x02, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x03, 0x08, 0x83, 0x13, 0x03, 0x83, 0x00, 0x83, 0x23, 0x03, 0x00, 0xb7, 0x04, 0x00, 0xfe, 0x93, 0x84, 0xf4, 0xff, 0xb3, 0xf3, 0x93, 0x00, 0xb7, 0x04, 0x00, 0x02, 0xb3, 0xe3, 0x93, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x08, 0x00, 0x00, 0x23, 0xa0, 0x02, 0x00, 0x23, 0xa6, 0x02, 0x00, 0xb7, 0x03, 0x20, 0x00, 0x93, 0x83, 0x43, 0x01, 0x23, 0xa2, 0x72, 0x00, 0xb7, 0x03, 0x00, 0xa3, 0x23, 0xa4, 0x72, 0x00, 0xb7, 0x23, 0x4e, 0xd0, 0x93, 0x83, 0x53, 0x5a, 0x23, 0xa2, 0x72, 0x02, 0x0f, 0x00, 0x30, 0x03, 0x83, 0xa8, 0x02, 0x00, 0xe3, 0x8e, 0x08, 0xff, 0x83, 0xa3, 0x42, 0x00, 0x13, 0x03, 0x10, 0x00, 0x63, 0x9c, 0x63, 0x00, 0x03, 0xa3, 0x82, 0x00, 0x83, 0x23, 0x03, 0x00, 0x23, 0xa8, 0x72, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x6f, 0x00, 0x80, 0x1a, 0x13, 0x03, 0x20, 0x00, 0x63, 0x9c, 0x63, 0x00, 0x03, 0xa3, 0x82, 0x00, 0x83, 0xa3, 0x02, 0x01, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x6f, 0x00, 0xc0, 0x18, 0x37, 0xd3, 0x0a, 0x83, 0x13, 0x03, 0x83, 0x44, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x83, 0xa3, 0x82, 0x00, 0x37, 0x13, 0x08, 0x83, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x93, 0x00, 0x88, 0x13, 0x03, 0x43, 0x00, 0xb7, 0x03, 0x00, 0xff, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x03, 0x09, 0xb7, 0x03, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x03, 0x09, 0xb7, 0x03, 0x00, 0x00, 0x93, 0x83, 0x03, 0x40, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x03, 0x0b, 0xb7, 0x03, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x83, 0x09, 0xb7, 0x03, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0xc3, 0x09, 0xb7, 0x43, 0x00, 0x00, 0x93, 0x83, 0xc3, 0xff, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x43, 0x0a, 0xb7, 0x13, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x83, 0x0b, 0xb7, 0x03, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x03, 0x09, 0xb7, 0x03, 0x00, 0x00, 0x93, 0x83, 0x13, 0x40, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x03, 0x09, 0xb7, 0x03, 0x00, 0x00, 0x93, 0x83, 0x33, 0x40, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x43, 0x0b, 0x37, 0x49, 0x00, 0x00, 0x13, 0x09, 0xc9, 0xff, 0x37, 0x84, 0x01, 0x00, 0x13, 0x04, 0x04, 0x6a, 0x83, 0x23, 0x03, 0x00, 0x63, 0x86, 0x23, 0x01, 0x13, 0x04, 0xf4, 0xff, 0xe3, 0x1a, 0x04, 0xfe, 0x23, 0xa8, 0x72, 0x00, 0x37, 0x33, 0x02, 0x82, 0x13, 0x03, 0x83, 0x0b, 0x83, 0x23, 0x03, 0x00, 0x23, 0xaa, 0x72, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x93, 0x00, 0x88, 0x13, 0x03, 0x43, 0x00, 0xb7, 0x03, 0x00, 0x00, 0x23, 0x20, 0x73, 0x00, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x05, 0x24, 0x02, 0xb7, 0x05, 0x25, 0x02, 0x03, 0x26, 0x05, 0x00, 0x13, 0x05, 0x05, 0x02, 0xe3, 0x1c, 0xb5, 0xfe, 0x0f, 0x00, 0x30, 0x03, 0x37, 0x85, 0x41, 0x00, 0xb7, 0xc5, 0x41, 0x00, 0xb7, 0x06, 0x22, 0x02, 0x03, 0x26, 0x05, 0x00, 0x23, 0xa0, 0xc6, 0x00, 0x13, 0x05, 0x45, 0x00, 0x93, 0x86, 0x46, 0x00, 0xe3, 0x18, 0xb5, 0xfe, 0x0f, 0x00, 0x30, 0x03, 0x13, 0x88, 0x08, 0x00, 0x23, 0xa6, 0x12, 0x01, 0x0f, 0x00, 0x30, 0x03, 0x6f, 0xf0, 0x9f, 0xe2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x41, 0xe3, 0x57, 0xb4
++};
++
++
++static u32 wc_iq_buf[4096];
++bool mt7925e_wc_is_sdr_mode(void);
++void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev);
++static struct dentry *wc_iq_dentry;
++
++static void mt7925e_wc_dlm_read16k(struct mt792x_dev *dev);
++static struct mt792x_dev *wc_sdr_dev;
++static u32 wc_sdr_seq;
++static u32 wc_sdr_rate = 0; /* 0=320Msps/160MHz, 1=160Msps/80MHz, 2=80Msps/40MHz, 3=40Msps/20MHz */
++module_param_named(wc_sdr_rate, wc_sdr_rate, uint, 0644);
++
++static void mt7925e_wc_mbox_wr(struct mt792x_dev *dev, u32 off, u32 val)
++{
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 l1, l2;
++
++	l1 = ops->rr(mdev, MT_HIF_REMAP_L1);
++	l2 = ops->rr(mdev, MT_HIF_REMAP_L2);
++	ops->rmw(mdev, MT_HIF_REMAP_L1, MT_HIF_REMAP_L1_MASK, MT_HIF_REMAP_BASE_L2);
++	ops->wr(mdev, MT_HIF_REMAP_L2, WC_NONCE_MAILBOX & ~0xfff);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++	ops->wr(mdev, MT_HIF_REMAP_BASE_L1 + (WC_NONCE_MAILBOX & 0xfff) + off, val);
++	ops->wr(mdev, MT_HIF_REMAP_L2, l2);
++	ops->wr(mdev, MT_HIF_REMAP_L1, l1);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++}
++
++static u32 mt7925e_wc_mbox_rr(struct mt792x_dev *dev, u32 off)
++{
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 l1, l2, v;
++
++	l1 = ops->rr(mdev, MT_HIF_REMAP_L1);
++	l2 = ops->rr(mdev, MT_HIF_REMAP_L2);
++	ops->rmw(mdev, MT_HIF_REMAP_L1, MT_HIF_REMAP_L1_MASK, MT_HIF_REMAP_BASE_L2);
++	ops->wr(mdev, MT_HIF_REMAP_L2, WC_NONCE_MAILBOX & ~0xfff);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++	v = ops->rr(mdev, MT_HIF_REMAP_BASE_L1 + (WC_NONCE_MAILBOX & 0xfff) + off);
++	ops->wr(mdev, MT_HIF_REMAP_L2, l2);
++	ops->wr(mdev, MT_HIF_REMAP_L1, l1);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++	return v;
++}
++
++static bool wc_sdr_is_mt7927;
++static bool wc27_warmed_up;
++static u8 wc27_last_band;
++static bool wc27_p0_b8x_valid;
++static bool wc27_p2_b8x_valid;
++static u32 wc27_p0_b8x[3];
++static u32 wc27_p2_b8x[3];
++
++static int wc27_rf_wr(struct mt792x_dev *dev, u32 port, u32 reg, u32 val, bool wait)
++{
++	struct {
++		u8 __rsv[4];
++		struct {
++			__le16 tag;
++			__le16 len;
++			__le16 ant;
++			u8 __rsv[2];
++			__le32 idx;
++			__le32 data;
++		} __packed rf_reg;
++	} __packed req = {
++		.rf_reg = {
++			.tag = cpu_to_le16(UNI_CMD_ACCESS_RF_REG_BASIC),
++			.len = cpu_to_le16(sizeof(req.rf_reg)),
++			.ant = cpu_to_le16(port),
++			.idx = cpu_to_le32(0x99000000U | ((port & 0xffU) << 16) | (reg & 0xffffU)),
++			.data = cpu_to_le32(val),
++		},
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(REG_ACCESS),
++				 &req, sizeof(req), wait);
++}
++
++static int wc27_rf_rd(struct mt792x_dev *dev, u32 port, u32 reg, u32 *val)
++{
++	return mt7925_mcu_regval(dev,
++				 0x99000000U | ((port & 0xffU) << 16) | (reg & 0xffffU),
++				 val, false);
++}
++
++static u32 wc27_rr(struct mt792x_dev *dev, u32 addr)
++{
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 orig, val;
++
++	orig = ops->rr(mdev, 0x01b8);
++	ops->wr(mdev, 0x01b8, (orig & 0xffffU) | ((addr >> 16) << 16));
++	ops->rr(mdev, 0x01b8);
++	val = ops->rr(mdev, 0x040000 + (addr & 0xffffU));
++	ops->wr(mdev, 0x01b8, orig);
++	ops->rr(mdev, 0x01b8);
++	return val;
++}
++
++static void wc27_wr(struct mt792x_dev *dev, u32 addr, u32 val)
++{
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 orig;
++
++	orig = ops->rr(mdev, 0x01b8);
++	ops->wr(mdev, 0x01b8, (orig & 0xffffU) | ((addr >> 16) << 16));
++	ops->rr(mdev, 0x01b8);
++	ops->wr(mdev, 0x040000 + (addr & 0xffffU), val);
++	ops->wr(mdev, 0x01b8, orig);
++	ops->rr(mdev, 0x01b8);
++}
++
++static int wc27_capture_once(struct mt792x_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	u8 start_cmd[92] = {
++		[6] = 88, [9] = 1, [12] = 1, [16] = 3,
++		[20] = 1, [22] = 1, [26] = 0, [28] = 200,
++	};
++	u8 stop_cmd[92] = {
++		[6] = 88, [9] = 0, [12] = 1, [16] = 3,
++		[20] = 0, [22] = 0, [26] = 0, [28] = 200,
++	};
++	u32 d448 = 0x00230014U - ((wc_sdr_rate & 3U) << 16);
++	u32 b0_1000, b1_1000, b8, ba, i;
++	int ret, tries;
++
++	dev->pm.enable = false;
++	__mt792x_mcu_drv_pmctrl(dev);
++
++	b0_1000 = wc27_rr(dev, 0x83081000);
++	b1_1000 = wc27_rr(dev, 0x83181000);
++
++	wc27_wr(dev, 0x830a1004, 0x40);
++	wc27_wr(dev, 0x831a1004, 0x40);
++
++	ret = mt76_mcu_send_msg(mdev, MT7925_WC_PHY_ICS_CMD,
++				start_cmd, sizeof(start_cmd), true);
++	if (ret)
++		return ret;
++
++	wc27_wr(dev, 0x83081000, b0_1000);
++	wc27_wr(dev, 0x83181000, b1_1000);
++
++	for (i = 0; i < 2; i++) {
++		b8 = (i == 0) ? 0x83180000 : 0x83080000;
++		ba = (i == 0) ? 0x831a0000 : 0x830a0000;
++		wc27_wr(dev, ba + 0xd440, (wc27_rr(dev, ba + 0xd440) & ~0xffU) | 0x11U);
++		wc27_wr(dev, ba + 0xdd58, wc27_rr(dev, ba + 0xdd58) & ~(3U << 18));
++		wc27_wr(dev, ba + 0xd460, (wc27_rr(dev, ba + 0xd460) & ~3U) | 2U);
++		wc27_wr(dev, ba + 0xd468, 0x100);
++		wc27_wr(dev, ba + 0xd448, d448);
++		wc27_wr(dev, ba + 0x3008, wc27_rr(dev, ba + 0x3008) & ~0x00600000U);
++		wc27_wr(dev, ba + 0x1000, 0x04090000);
++		wc27_wr(dev, ba + 0x1008, 0);
++		wc27_wr(dev, b8 + 0x0004, (wc27_rr(dev, b8 + 0x0004) & ~((1U << 25) | 0x3840U)) | (1U << 25));
++		wc27_wr(dev, b8 + 0x0008, (wc27_rr(dev, b8 + 0x0008) & ~((1U << 25) | 0x3840U)) | (1U << 25));
++	}
++
++	wc27_wr(dev, 0x831a1004, (wc27_rr(dev, 0x831a1004) & ~0x3ffU) | 0x10U);
++	wc27_wr(dev, 0x830a1004, (wc27_rr(dev, 0x830a1004) & ~0x3ffU) | 0x10U);
++
++	/* Reset ICAP1 head/count and re-trigger before polling 0x800240b4 == 0xffc
++	 * so every snapshot is guaranteed fresh rather than re-reading stale SRAM. */
++	wc27_wr(dev, 0x80024090, 0);
++	wc27_wr(dev, 0x80024090, 0x400);
++	wc27_wr(dev, 0x800240b0, 0);
++	wc27_wr(dev, 0x80024098, 0);
++	wc27_wr(dev, 0x8002409c, 0xffc);
++	wc27_wr(dev, 0x800240a4, 0x400);
++	wc27_wr(dev, 0x800240b8, 0);
++	wc27_wr(dev, 0x80024090, 0x401);
++	wc27_wr(dev, 0x80024090, 0x403);
++
++	for (tries = 0; tries < 250; tries++) {
++		if (wc27_rr(dev, 0x800240b4) == 0xffc)
++			break;
++		udelay(20);
++	}
++
++	mt76_mcu_send_msg(mdev, MT7925_WC_PHY_ICS_CMD,
++			  stop_cmd, sizeof(stop_cmd), true);
++	wc27_wr(dev, 0x88009004, 0);
++
++	/* Read 1024 14-bit IQ words from Band 1 ICAP1 SRAM (0x00416000 -> BAR0 0x096000)
++	 * and pack into even slots of wc_iq_buf[4096] to match wc_mt7925_fft format. */
++	memset(wc_iq_buf, 0, sizeof(wc_iq_buf));
++	for (i = 0; i < 1024; i++)
++		wc_iq_buf[i * 2] = ops->rr(mdev, 0x096000 + i * 4);
++
++	return (wc27_rr(dev, 0x800240b4) == 0xffc) ? 0 : -ETIMEDOUT;
++}
++
++static int wc27_capture_iq(struct mt792x_dev *dev)
++{
++	int ret, tries, i;
++
++	for (tries = 0; tries < (wc27_warmed_up ? 1 : 16); tries++) {
++		bool dirty = false;
++
++		ret = wc27_capture_once(dev);
++		if (ret)
++			return ret;
++		for (i = 0; i < 1024; i++) {
++			if (wc_iq_buf[i * 2] & 0xc000c000U) {
++				dirty = true;
++				break;
++			}
++		}
++		if (!dirty) {
++			wc27_warmed_up = true;
++			return 0;
++		}
++	}
++	return -EIO;
++}
++
++#define WC27_BURST_MAX_CHUNKS 4096U /* max 4096 x 4 KiB Path0 = 16 MiB = 209.72 ms @ 20 Msps */
++#define WC27_BURST_MAX_BYTES (WC27_BURST_MAX_CHUNKS * 8192U)
++#define MT7925_WC_SPECTRUM_CMD (__MCU_CMD_FIELD_UNI | __MCU_CMD_FIELD_WM | 0x30)
++static DEFINE_MUTEX(wc27_burst_lock);
++static u32 *wc27_burst_buf;
++static u32 wc27_burst_bytes;
++static u32 wc_burst_chunks = 2148U; /* default ~110 ms @ 20 Msps (8.39 MiB Path0) */
++static u32 wc_burst_bw; /* 0=20 Msps, 1=40 Msps, 2=80 Msps, 3=160 Msps (4B linear) */
++static u32 wc_snap_bw; /* 0=legacy ICAP1, 3=160 Msps UMAC snap, 4=320 Msps UMAC snap */
++module_param_named(wc_burst_chunks, wc_burst_chunks, uint, 0644);
++module_param_named(wc_burst_bw, wc_burst_bw, uint, 0644);
++module_param_named(wc_snap_bw, wc_snap_bw, uint, 0644);
++
++#define WC27_DMA_RING_CNT 2048U
++#define WC25_DMA_RING_CNT 128U
++#define WC27_DMA_RING_BYTES (WC27_DMA_RING_CNT * 8192U)
++#define WC27_DMA_TX_CNT 16U
++struct wc27_dmad {
++	__le32 buf0;
++	__le32 ctrl;
++	__le32 buf1;
++	__le32 info;
++} __packed;
++static struct wc27_dmad *wc27_rx_desc;
++static dma_addr_t wc27_rx_desc_dma;
++static u32 *wc27_rx_slot[WC27_DMA_RING_CNT];
++static dma_addr_t wc27_rx_slot_dma[WC27_DMA_RING_CNT];
++static bool wc27_dma_inited;
++static u32 wc27_tx_cidx;
++static u32 wc27_rx_tail;
++static u32 wc27_rx_cidx;
++static bool wc27_direct_ring;
++static u32 wc27_direct_start;
++static u32 wc27_direct_chunks;
++static u32 wc27_direct_rearmed;
++
++static int wc27_send_spectrum(struct mt792x_dev *dev, bool enable, u32 ring,
++			      u32 length_samples, u32 bw, u32 phy_idx)
++{
++	struct {
++		u8 rsv[4];
++		__le16 tag;
++		__le16 len;
++		__le32 w[22];
++	} __packed req = {};
++
++	req.tag = cpu_to_le16(0);
++	req.len = cpu_to_le16(92);
++	req.w[0] = cpu_to_le32(enable ? 1U : 0U);
++	req.w[1] = cpu_to_le32(ring ? 1U : 0U);
++	req.w[2] = cpu_to_le32(0);
++	req.w[3] = cpu_to_le32(0x00204000U); /* stock capture node */
++	req.w[4] = cpu_to_le32(length_samples);
++	req.w[5] = cpu_to_le32(0);
++	req.w[9] = cpu_to_le32(phy_idx);
++	req.w[10] = cpu_to_le32(bw);
++	req.w[13] = cpu_to_le32(phy_idx);
++	req.w[17] = cpu_to_le32(0); /* SRC_SEL_DFE */
++
++	return mt76_mcu_send_msg(&dev->mt76, MT7925_WC_SPECTRUM_CMD,
++				 &req, sizeof(req), true);
++}
++
++static int wc27_capture_umac_snap(struct mt792x_dev *dev, u32 bw)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	u32 band_sel = (wc27_last_band == 2) ? 0U : 1U;
++	int ret, tries, i;
++
++	dev->pm.enable = false;
++	__mt792x_mcu_drv_pmctrl(dev);
++
++	for (tries = 0; tries < 4; tries++) {
++		bool dirty = false;
++		u32 prev_cr9, cr9, start;
++
++		wc27_wr(dev, 0x88009028, 0x00000001);
++		ret = wc27_send_spectrum(dev, true, 1U, 2048U, bw, band_sel);
++		if (ret) {
++			wc27_wr(dev, 0x88009028, 0x00000400);
++			wc27_wr(dev, 0x88009004, 0);
++			return ret;
++		}
++		wc27_wr(dev, 0x88009028, 0x00000001);
++
++		prev_cr9 = ops->rr(mdev, 0x0b30b4);
++		udelay(25);
++		if (ops->rr(mdev, 0x0b30b4) == prev_cr9)
++			udelay(50);
++
++		wc27_send_spectrum(dev, false, 0U, 0U, 0U, band_sel);
++		cr9 = ops->rr(mdev, 0x0b30b4) & 0xfffU;
++		wc27_wr(dev, 0x88009028, 0x00000400);
++		wc27_wr(dev, 0x88009004, 0);
++
++		memset(wc_iq_buf, 0, sizeof(wc_iq_buf));
++		if (bw == 4U) {
++			/* BW320 packs 4 consecutive 320 Msps 14-bit IQ words per 16B line
++			 * in 0xe0400000 (BAR0 0x070000). Start 64 words past final cr9 so
++			 * all 2048 samples are strictly contiguous with zero ring seam. */
++			start = (cr9 + 64U) & 0xffcU;
++			for (i = 0; i < 2048; i++) {
++				u32 idx = (start + (u32)i) & 0xfffU;
++				u32 w = ops->rr(mdev, 0x070000 + idx * 4U);
++
++				wc_iq_buf[i * 2] = w;
++				if (w & 0xc000c000U)
++					dirty = true;
++			}
++		} else {
++			/* BW160 (bw=3) packs Path0 in words 0..1 of each 16B line. */
++			start = ((cr9 + 64U) >> 2) & 0x3ffU;
++			for (i = 0; i < 512; i++) {
++				u32 line = (start + (u32)i) & 0x3ffU;
++				u32 base = 0x070000 + line * 16U;
++				u32 w0 = ops->rr(mdev, base);
++				u32 w1 = ops->rr(mdev, base + 4U);
++
++				wc_iq_buf[i * 4] = w0;
++				wc_iq_buf[i * 4 + 2] = w1;
++				if ((w0 | w1) & 0xc000c000U)
++					dirty = true;
++			}
++		}
++		if (!dirty)
++			return 0;
++	}
++	return -EIO;
++}
++
++static int wc27_capture_burst(struct mt792x_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	u32 n_chunks = clamp_t(u32, READ_ONCE(wc_burst_chunks), 64U, WC27_BURST_MAX_CHUNKS) & ~1U;
++	u32 bw = clamp_t(u32, READ_ONCE(wc_burst_bw), 0U, 3U);
++	bool linear_4b = (bw == 3U);
++	u32 uni_bw = linear_4b ? 2U : bw;
++	u32 chunk_words = linear_4b ? 2048U : 1024U;
++	u64 max_dt_ns = (uni_bw == 0U) ? 75000ULL : (uni_bw == 1U) ? 38000ULL : 20000ULL;
++	const u32 ring_cnt = WC27_DMA_RING_CNT;
++	const u32 tx_cnt = WC27_DMA_TX_CNT;
++	const u32 tx_desc_mcu = 0xe0408000U;
++	const u32 tx_desc_bar = 0x078000U;
++	u32 band_sel = (wc27_last_band == 2) ? 0U : 1U;
++	u32 i, chunk, tx_didx = 0, rx_pending_kick = 0;
++	u32 reaped = 0, overruns = 0, timeouts = 0, bad = 0, half = 0;
++	u32 cr0 = 0, cr9 = 0, int_sta = 0, glo = 0;
++	u64 t0_ns = 0, t1_ns = 0, prev_ns = 0;
++	int ret, tries;
++
++	if (wc27_direct_ring) {
++		/* Re-arm any unconsumed slots from a previous partial read */
++		while (wc27_direct_rearmed < wc27_direct_chunks) {
++			u32 idx = (wc27_direct_start + wc27_direct_rearmed) & (ring_cnt - 1U);
++			dma_sync_single_for_device(mdev->dev, wc27_rx_slot_dma[idx],
++						   8192U, DMA_FROM_DEVICE);
++			wc27_rx_desc[idx].ctrl = cpu_to_le32(8192U << 16);
++			wc27_rx_cidx = idx;
++			wc27_rx_tail = (idx + 1U) & (ring_cnt - 1U);
++			wc27_direct_rearmed++;
++		}
++		wmb();
++		ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++		wc27_direct_ring = false;
++	}
++	if (!(linear_4b && n_chunks < ring_cnt) && !wc27_burst_buf) {
++		wc27_burst_buf = vmalloc(WC27_BURST_MAX_BYTES);
++		if (!wc27_burst_buf)
++			return -ENOMEM;
++	}
++
++	dev->pm.enable = false;
++	__mt792x_mcu_drv_pmctrl(dev);
++
++	/* Allocate and program unused Host WFDMA0 RX0 + MCU_DMA0 TX0 ONCE per SDR session. */
++	if (!wc27_dma_inited) {
++		wc27_rx_desc = dma_alloc_coherent(mdev->dev, ring_cnt * sizeof(*wc27_rx_desc),
++						  &wc27_rx_desc_dma, GFP_KERNEL);
++		if (!wc27_rx_desc)
++			return -ENOMEM;
++		for (i = 0; i < ring_cnt; i++) {
++			wc27_rx_slot[i] = (u32 *)__get_free_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO, 1);
++			if (!wc27_rx_slot[i])
++				goto err_dma_alloc;
++			wc27_rx_slot_dma[i] = dma_map_single(mdev->dev, wc27_rx_slot[i],
++							     8192U, DMA_FROM_DEVICE);
++			if (dma_mapping_error(mdev->dev, wc27_rx_slot_dma[i])) {
++				free_pages((unsigned long)wc27_rx_slot[i], 1);
++				wc27_rx_slot[i] = NULL;
++				goto err_dma_alloc;
++			}
++			wc27_rx_desc[i].buf0 = cpu_to_le32(lower_32_bits(wc27_rx_slot_dma[i]));
++			wc27_rx_desc[i].ctrl = cpu_to_le32(8192U << 16);
++			wc27_rx_desc[i].buf1 = cpu_to_le32(upper_32_bits(wc27_rx_slot_dma[i]) & 0xfU);
++			wc27_rx_desc[i].info = 0;
++		}
++		wc27_rx_tail = 0;
++		wc27_rx_cidx = ring_cnt - 1U;
++		wc27_tx_cidx = 0;
++
++		ops->wr(mdev, 0x0d4680, (0x02c0U << 16) | 4U);
++		ops->wr(mdev, 0x0d4500, lower_32_bits(wc27_rx_desc_dma));
++		ops->wr(mdev, 0x0d4504, ring_cnt | ((upper_32_bits(wc27_rx_desc_dma) & 0xfU) << 16));
++		ops->wr(mdev, 0x0d4280, BIT(0));
++		wmb();
++		ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++
++		/* Pre-populate MCU_DMA0 TX0 descriptors: even=0xe0400000, odd=0xe0402000 */
++		for (i = 0; i < tx_cnt; i++) {
++			u32 src = (i & 1U) ? 0xe0402000U : 0xe0400000U;
++			ops->wr(mdev, tx_desc_bar + i * 16U + 0U, src);
++			ops->wr(mdev, tx_desc_bar + i * 16U + 4U, 0);
++			ops->wr(mdev, tx_desc_bar + i * 16U + 8U, 0);
++			ops->wr(mdev, tx_desc_bar + i * 16U + 12U, 0);
++		}
++		ops->wr(mdev, 0x002600, (0x0080U << 16) | 2U);
++		ops->wr(mdev, 0x002300, tx_desc_mcu);
++		ops->wr(mdev, 0x002304, tx_cnt);
++		ops->wr(mdev, 0x00220c, BIT(0));
++		ops->wr(mdev, 0x002308, 0);
++		wc27_dma_inited = true;
++	}
++
++	/* Arm UNI 0x30 in circular ring mode (W_RING=1) into UMAC pool 0xe0400000 */
++	wc27_wr(dev, 0x88009028, 0x00000001);
++	ret = wc27_send_spectrum(dev, true, 1U, 2048U, uni_bw, band_sel);
++	wc27_wr(dev, 0x88009028, 0x00000001);
++
++	if (!ret) {
++		unsigned long irq_flags = 0;
++		bool irq_masked;
++		bool direct_zero_copy = (linear_4b && n_chunks < ring_cnt);
++		bool inloop_reap = (n_chunks >= ring_cnt);
++		u32 start_tail = wc27_rx_tail;
++
++		preempt_disable();
++		irq_masked = (smp_processor_id() != 0);
++		if (irq_masked)
++			local_irq_save(irq_flags);
++		tx_didx = ops->rr(mdev, 0x00230c) & (tx_cnt - 1U);
++		/* Synchronize to first half boundary before starting timer */
++		for (tries = 0; tries < 500; tries++) {
++			if (ops->rr(mdev, 0x0b30b4) < 0x800U)
++				break;
++			udelay(1);
++		}
++		t0_ns = ktime_get_ns();
++		prev_ns = t0_ns;
++
++		for (chunk = 0; chunk < n_chunks; chunk++) {
++			u32 slot = wc27_tx_cidx & (tx_cnt - 1U);
++			u64 now_ns;
++
++			/* Wait for ICAP0 writer to move into the opposite 8 KiB half */
++			for (tries = 0; tries < 500; tries++) {
++				cr9 = ops->rr(mdev, 0x0b30b4);
++				if (half == 0 && cr9 >= 0x800U)
++					break;
++				if (half == 1 && cr9 < 0x800U)
++					break;
++				cpu_relax();
++			}
++			now_ns = ktime_get_ns();
++			if (tries == 500)
++				timeouts++;
++			else if (chunk > 0 && (now_ns - prev_ns) > max_dt_ns)
++				overruns++;
++			prev_ns = now_ns;
++
++			/* Only poll TX DIDX when ring appears full */
++			if (unlikely(((wc27_tx_cidx + 1U) & (tx_cnt - 1U)) == tx_didx)) {
++				for (tries = 0; tries < 500; tries++) {
++					tx_didx = ops->rr(mdev, 0x00230c) & (tx_cnt - 1U);
++					if (((wc27_tx_cidx + 1U) & (tx_cnt - 1U)) != tx_didx)
++						break;
++					cpu_relax();
++				}
++			}
++
++			ops->wr(mdev, tx_desc_bar + slot * 16U + 4U,
++				BIT(30) | (8192U << 16));
++			wmb();
++			wc27_tx_cidx = (wc27_tx_cidx + 1U) & (tx_cnt - 1U);
++			ops->wr(mdev, 0x002308, wc27_tx_cidx);
++			half ^= 1U;
++
++			/* Zero-MMIO RX reap only needed if burst exceeds HW ring capacity */
++			if (inloop_reap &&
++			    (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
++				u32 backlog = (chunk + 1U > reaped) ? (chunk + 1U - reaped) : 0U;
++				u32 budget = (backlog > 64U) ? 2U : 1U;
++
++				rmb();
++				while (budget-- && reaped < n_chunks &&
++				       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
++					dma_addr_t p = wc27_rx_slot_dma[wc27_rx_tail];
++					const u64 *src64 = (const u64 *)wc27_rx_slot[wc27_rx_tail];
++					u64 *dst64 = (u64 *)(wc27_burst_buf + reaped * chunk_words);
++
++					dma_sync_single_for_cpu(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
++					if (linear_4b) {
++						memcpy(dst64, src64, 8192U);
++					} else {
++						u32 b;
++						for (b = 0; b < 512U; b++) {
++							u64 w = src64[b * 2U];
++							dst64[b] = w;
++							if (unlikely(w & 0xc000c000c000c000ULL))
++								bad++;
++						}
++					}
++					dma_sync_single_for_device(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
++					wc27_rx_desc[wc27_rx_tail].ctrl = cpu_to_le32(8192U << 16);
++					wc27_rx_cidx = wc27_rx_tail;
++					wc27_rx_tail = (wc27_rx_tail + 1U) & (ring_cnt - 1U);
++					reaped++;
++					rx_pending_kick++;
++				}
++				if (rx_pending_kick >= 8U) {
++					wmb();
++					ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++					rx_pending_kick = 0;
++				}
++			}
++		}
++
++		/* Drain MCU_DMA0 TX0 BEFORE stopping ICAP0! */
++		for (tries = 0; tries < 500; tries++) {
++			tx_didx = ops->rr(mdev, 0x00230c) & (tx_cnt - 1U);
++			if (tx_didx == wc27_tx_cidx)
++				break;
++			udelay(10);
++		}
++		t1_ns = ktime_get_ns();
++		if (irq_masked)
++			local_irq_restore(irq_flags);
++		preempt_enable();
++
++		if (direct_zero_copy) {
++			/* Wait for all HRX0 descriptors to complete; wc27_iq_burst_read()
++			 * copies directly from wc27_rx_slot[] to userspace with zero memcpy! */
++			for (tries = 0; tries < 200 && reaped < n_chunks; tries++) {
++				u32 idx = (start_tail + reaped) & (ring_cnt - 1U);
++				if (le32_to_cpu(READ_ONCE(wc27_rx_desc[idx].ctrl)) & BIT(31)) {
++					rmb();
++					while (reaped < n_chunks) {
++						idx = (start_tail + reaped) & (ring_cnt - 1U);
++						if (!(le32_to_cpu(READ_ONCE(wc27_rx_desc[idx].ctrl)) & BIT(31)))
++							break;
++						reaped++;
++					}
++				} else {
++					udelay(5);
++				}
++			}
++			wc27_direct_ring = (reaped > 0);
++			wc27_direct_start = start_tail;
++			wc27_direct_chunks = reaped;
++			wc27_direct_rearmed = 0;
++		} else {
++			/* Reap any remaining HRX0 descriptors into wc27_burst_buf */
++			for (tries = 0; tries < 200 && reaped < n_chunks; tries++) {
++				if (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31)) {
++					rmb();
++					while (reaped < n_chunks &&
++					       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
++						dma_addr_t p = wc27_rx_slot_dma[wc27_rx_tail];
++						const u64 *src64 = (const u64 *)wc27_rx_slot[wc27_rx_tail];
++						u64 *dst64 = (u64 *)(wc27_burst_buf + reaped * chunk_words);
++
++						dma_sync_single_for_cpu(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
++						if (linear_4b) {
++							memcpy(dst64, src64, 8192U);
++						} else {
++							u32 b;
++							for (b = 0; b < 512U; b++) {
++								u64 w = src64[b * 2U];
++								dst64[b] = w;
++								if (unlikely(w & 0xc000c000c000c000ULL))
++									bad++;
++							}
++						}
++						dma_sync_single_for_device(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
++						wc27_rx_desc[wc27_rx_tail].ctrl = cpu_to_le32(8192U << 16);
++						wc27_rx_cidx = wc27_rx_tail;
++						wc27_rx_tail = (wc27_rx_tail + 1U) & (ring_cnt - 1U);
++						reaped++;
++						rx_pending_kick++;
++					}
++				} else {
++					udelay(5);
++				}
++			}
++			if (rx_pending_kick) {
++				wmb();
++				ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++				rx_pending_kick = 0;
++			}
++		}
++
++		cr0 = ops->rr(mdev, 0x0b3090);
++		cr9 = ops->rr(mdev, 0x0b30b4);
++		int_sta = ops->rr(mdev, 0x002110);
++		glo = ops->rr(mdev, 0x0d4208);
++		wc27_send_spectrum(dev, false, 0U, 0U, 0U, band_sel);
++	}
++
++	wc27_wr(dev, 0x88009028, 0x00000400);
++	wc27_wr(dev, 0x88009004, 0);
++	if (linear_4b && !wc27_direct_ring) {
++		const u64 *buf64 = (const u64 *)wc27_burst_buf;
++		u32 n64 = reaped * 1024U;
++		for (i = 0; i < n64; i++) {
++			if (unlikely(buf64[i] & 0xc000c000c000c000ULL))
++				bad++;
++		}
++	}
++	wc27_burst_bytes = reaped * (linear_4b ? 8192U : 4096U);
++
++	dev_info(mdev->dev,
++		 "WC MT7927 DMA-burst: bw=%u ret=%d reaped=%u/%u overruns=%u to=%u int=%08x glo=%08x bad=%u dur_us=%llu\n",
++		 bw, ret, reaped, n_chunks, overruns, timeouts, int_sta, glo, bad,
++		 (unsigned long long)div_u64(t1_ns - t0_ns, 1000U));
++
++	return ret;
++
++err_dma_alloc:
++	for (i = 0; i < ring_cnt; i++) {
++		if (wc27_rx_slot[i]) {
++			dma_unmap_single(mdev->dev, wc27_rx_slot_dma[i],
++					 8192U, DMA_FROM_DEVICE);
++			free_pages((unsigned long)wc27_rx_slot[i], 1);
++			wc27_rx_slot[i] = NULL;
++		}
++	}
++	if (wc27_rx_desc) {
++		dma_free_coherent(mdev->dev, ring_cnt * sizeof(*wc27_rx_desc),
++				  wc27_rx_desc, wc27_rx_desc_dma);
++		wc27_rx_desc = NULL;
++	}
++	return -ENOMEM;
++}
++
++static u32 *wc25_rx_slot[WC25_DMA_RING_CNT];
++static dma_addr_t wc25_rx_slot_dma[WC25_DMA_RING_CNT];
++
++static void wc_sdr_mmio_wr(struct mt792x_dev *dev, u32 addr, u32 val);
++static u32 wc_sdr_rf_xfer(struct mt792x_dev *dev, u32 port, u32 reg, u32 val, bool is_read);
++
++static int wc25_capture_burst(struct mt792x_dev *dev)
++{
++	/* MT7925 ICAP0:
++	 *   bw=0 => 20 Msps (CR10=0x00010000, 8B/sample, 160 MB/s, LPF=20MHz)
++	 *   bw=1 => 40 Msps (CR10=0x08080000, 6B/sample packer, 240 MB/s, LPF=40MHz)
++	 *   bw=2 => free-run PSE-DMA benchmark (no ICAP0 pacing)
++	 */
++	static const u32 d448_lut[3] = { 0x00230014U, 0x00230014U, 0x00220014U };
++	static const u32 cbw_lut[3]  = { 0x80000000U, 0x81000000U, 0x81000000U };
++	struct mt76_dev *mdev = &dev->mt76;
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	u32 bw = clamp_t(u32, READ_ONCE(wc_burst_bw), 0U, 2U);
++	bool pack_6b = (bw == 1U);
++	u32 n_chunks = clamp_t(u32, READ_ONCE(wc_burst_chunks), 64U, WC27_BURST_MAX_CHUNKS) & ~1U;
++	u32 n_frames = pack_6b ? ((n_chunks >> 1) * 3U) : (n_chunks * 2U);
++	const u32 ring_cnt = WC25_DMA_RING_CNT; /* 128 x 4 KiB = 512 KiB cacheable streaming */
++	u32 i, reaped = 0, bad = 0, enq_cnt = 0, seq, out_samps = 0, phase = 0;
++	u64 t0_ns = 0, t1_ns = 0, deadline_ns;
++	int tries;
++
++	if (!wc27_burst_buf) {
++		wc27_burst_buf = vmalloc(WC27_BURST_MAX_BYTES);
++		if (!wc27_burst_buf)
++			return -ENOMEM;
++	}
++
++	if (!wc27_dma_inited) {
++		u32 c0;
++		wc27_rx_desc = dma_alloc_coherent(mdev->dev, ring_cnt * sizeof(*wc27_rx_desc),
++						  &wc27_rx_desc_dma, GFP_KERNEL);
++		if (!wc27_rx_desc)
++			return -ENOMEM;
++		for (i = 0; i < ring_cnt; i++) {
++			wc25_rx_slot[i] = (u32 *)__get_free_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
++			if (!wc25_rx_slot[i])
++				return -ENOMEM;
++			wc25_rx_slot_dma[i] = dma_map_single(mdev->dev, wc25_rx_slot[i],
++							     4096U, DMA_FROM_DEVICE);
++			if (dma_mapping_error(mdev->dev, wc25_rx_slot_dma[i])) {
++				free_page((unsigned long)wc25_rx_slot[i]);
++				wc25_rx_slot[i] = NULL;
++				return -ENOMEM;
++			}
++			wc27_rx_desc[i].buf0 = cpu_to_le32(lower_32_bits(wc25_rx_slot_dma[i]));
++			wc27_rx_desc[i].ctrl = cpu_to_le32(4096U << 16);
++			wc27_rx_desc[i].buf1 = cpu_to_le32(upper_32_bits(wc25_rx_slot_dma[i]) & 0xfU);
++			wc27_rx_desc[i].info = 0;
++		}
++		wc27_rx_tail = 0;
++		wc27_rx_cidx = ring_cnt - 1U;
++
++		/* Program Host WFDMA0 RX0 (BAR0 0x0d4500) for 4 KiB PSE HIF QID 2 frames (16-desc prefetch) */
++		ops->wr(mdev, 0x0d4680, (0x0000U << 16) | 16U);
++		ops->wr(mdev, 0x0d4500, lower_32_bits(wc27_rx_desc_dma));
++		ops->wr(mdev, 0x0d4504, ring_cnt | ((upper_32_bits(wc27_rx_desc_dma) & 0xfU) << 16));
++		ops->wr(mdev, 0x0d4280, BIT(0));
++		wmb();
++		ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++
++		/* Re-init PSE once at PBUF_OFFSET=0 with 2048 pages (256 KiB = 64 x 4 KiB) */
++		c0 = ops->rr(mdev, 0x00c000);
++		ops->wr(mdev, 0x00c000, c0 | 3U);
++		udelay(20);
++		ops->wr(mdev, 0x00c004, 2048U);
++		ops->wr(mdev, 0x00c000, c0 & ~3U);
++		udelay(20);
++		for (tries = 0; tries < 1000; tries++) {
++			if (ops->rr(mdev, 0x00c000) & 4U)
++				break;
++			udelay(5);
++		}
++		ops->wr(mdev, 0x00c108, (2047U << 16) | 64U);
++		ops->wr(mdev, 0x00c110, (2047U << 16) | 64U);
++		ops->wr(mdev, 0x00c114, (2047U << 16) | 64U);
++		ops->wr(mdev, 0x00c118, (2047U << 16) | 64U);
++		static const u32 wc25_rv32_pump[] = {
++			0x00300313U, 0x0e639263U, 0x0082a403U, 0x01f45b93U,
++			0x00141413U, 0x00145413U, 0x00000493U, 0x820c8537U,
++			0x820235b7U, 0xb0000637U, 0x380016b7U, 0x80000737U,
++			0x40070713U, 0x820107b7U, 0x1fff0a37U, 0x02000a93U,
++			0x00400c93U, 0x00001b37U, 0xfffb0b13U, 0x0884d863U,
++			0x00010c37U, 0x34e52823U, 0x35052303U, 0xfe034ee3U,
++			0x35452303U, 0x01637333U, 0x01631863U, 0xfffc0c13U,
++			0xfe0c12e3U, 0x0680006fU, 0x00535393U, 0x03f3f393U,
++			0x020b9863U, 0x0b45a903U, 0x00a95913U, 0x03f97913U,
++			0x0b45a983U, 0x00a9d993U, 0x03f9f993U, 0xff3914e3U,
++			0x40790933U, 0x03f97913U, 0xfd994ee3U, 0xfd595ce3U,
++			0x00f31913U, 0x00c96933U, 0x00d92023U, 0x0330000fU,
++			0x006a69b3U, 0x33352223U, 0x32f52023U, 0x32052903U,
++			0xfe094ee3U, 0x00148493U, 0xf75ff06fU, 0x0092a823U,
++			0x0330000fU, 0xe9dff06fU, 0xd11ff06fU,
++		};
++		for (i = 0; i < ARRAY_SIZE(wc25_rv32_pump); i++)
++			wc_sdr_mmio_wr(dev, WC_NONCE_ENTRY + 0x500U + i * 4U, wc25_rv32_pump[i]);
++		wc_sdr_mmio_wr(dev, WC_NONCE_ENTRY + 0x2e0U, 0x22639063U);
++		wc27_dma_inited = true;
++	}
++
++	/* Program A-die RX LPF (p0/p1 0x100: 0=20MHz, 1=40MHz), DFE rate & CBW + Type-0 UMAC pool route */
++	wc_sdr_rf_xfer(dev, 0, 0x100, (bw >= 1U) ? 1U : 0U, false);
++	wc_sdr_rf_xfer(dev, 1, 0x100, (bw >= 1U) ? 1U : 0U, false);
++	wc_sdr_mmio_wr(dev, 0x830ad448U, d448_lut[bw]);
++	wc_sdr_mmio_wr(dev, 0x83081000U, cbw_lut[bw]);
++	wc_sdr_mmio_wr(dev, 0x88009004U, 0xff000000U);
++	wc_sdr_mmio_wr(dev, 0x8800900cU, 0x02249000U);
++	wc_sdr_mmio_wr(dev, 0x88009018U, 0x30001000U);
++	wc_sdr_mmio_wr(dev, 0x8800901cU, 0x70005000U);
++	wc_sdr_mmio_wr(dev, 0x88009020U, 0x00001000U);
++	wc_sdr_mmio_wr(dev, 0x88009024U, 0x02000000U);
++	wc_sdr_mmio_wr(dev, 0x88009028U, 0x0003c001U);
++	wc_sdr_mmio_wr(dev, 0x8800902cU, 0x00000180U);
++
++	/* Arm ICAP0 (0x82023090) in 256 KiB circular ring mode (64 x 4 KiB PSE frames) */
++	wc_sdr_mmio_wr(dev, 0x82023090U, 0x00000000U);
++	wc_sdr_mmio_wr(dev, 0x82023090U, 0x00002400U);
++	wc_sdr_mmio_wr(dev, 0x820230b0U, 0x00000000U);
++	wc_sdr_mmio_wr(dev, 0x82023098U, 0x00000000U);
++	wc_sdr_mmio_wr(dev, 0x8202309cU, 0x0000fffcU); /* 256 KiB ring */
++	wc_sdr_mmio_wr(dev, 0x820230a4U, 0x00007fffU);
++	wc_sdr_mmio_wr(dev, 0x820230b8U, (bw == 0U) ? 0x00010000U : pack_6b ? 0x08080000U : 0x08000000U);
++	wc_sdr_mmio_wr(dev, 0x82023090U, 0x00002401U);
++	if (bw != 2U)
++		wc_sdr_mmio_wr(dev, 0x82023090U, 0x00002403U);
++
++	/* Kick 480 MHz on-chip RV32I cmd==3 PSE-DMA pump (0.3 us/frame) */
++	seq = ++wc_sdr_seq;
++	if (!seq)
++		seq = ++wc_sdr_seq;
++	mt7925e_wc_mbox_wr(dev, 4, 3U);
++	mt7925e_wc_mbox_wr(dev, 8, (bw == 2U) ? (n_frames | BIT(31)) : n_frames);
++	mt7925e_wc_mbox_wr(dev, 16, 0U);
++
++	preempt_disable();
++	t0_ns = ktime_get_ns();
++	deadline_ns = t0_ns + 500000000ULL; /* 500 ms safety timeout */
++	mt7925e_wc_mbox_wr(dev, 0, seq);
++
++	/* Host ARM64 only reaps cacheable HRX0 descriptors via DMA_DONE bit (like mt76_dma_rx_poll) */
++	while (reaped < n_frames) {
++		u32 ctrl = le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl));
++		if (ctrl & BIT(31)) {
++			rmb();
++			while (reaped < n_frames &&
++			       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
++				dma_addr_t p = wc25_rx_slot_dma[wc27_rx_tail];
++				const u32 *src_w = wc25_rx_slot[wc27_rx_tail];
++				u32 *dst_w = wc27_burst_buf + out_samps;
++				u32 k;
++
++				dma_sync_single_for_cpu(mdev->dev, p, 4096U, DMA_FROM_DEVICE);
++				if (pack_6b) {
++					/* 6B/sample stream: global word g%3==1 is zero, else 14-bit IQ sample.
++					 * 1024%3==1 so 3 frames = 683 + 682 + 683 = 2048 samples exactly. */
++					u32 *d = dst_w;
++					if (phase == 0U) {
++						u32 s0 = src_w[2];
++						*d++ = s0;
++						for (k = 2U; k < 1022U; k += 3U) {
++							u32 a = src_w[k], b = src_w[k + 1U];
++							*d++ = a;
++							*d++ = b;
++							if (unlikely((a | b) & 0xc000c000U))
++								bad++;
++						}
++						{
++							u32 a = src_w[1022], b = src_w[1023];
++							*d++ = a;
++							*d++ = b;
++							if (unlikely((a | b) & 0xc000c000U))
++								bad++;
++						}
++						out_samps += 683U;
++						phase = 1U;
++					} else if (phase == 1U) {
++						for (k = 1U; k < 1024U; k += 3U) {
++							u32 a = src_w[k], b = src_w[k + 1U];
++							*d++ = a;
++							*d++ = b;
++							if (unlikely((a | b) & 0xc000c000U))
++								bad++;
++						}
++						out_samps += 682U;
++						phase = 2U;
++					} else {
++						u32 s1 = src_w[1];
++						*d++ = s1;
++						*d++ = s1;
++						if (unlikely(s1 & 0xc000c000U))
++							bad++;
++						for (k = 3U; k < 1023U; k += 3U) {
++							u32 a = src_w[k], b = src_w[k + 1U];
++							*d++ = a;
++							*d++ = b;
++							if (unlikely((a | b) & 0xc000c000U))
++								bad++;
++						}
++						{
++							u32 a = src_w[1023];
++							*d++ = a;
++							if (unlikely(a & 0xc000c000U))
++								bad++;
++						}
++						out_samps += 683U;
++						phase = 0U;
++					}
++				} else {
++					for (k = 1U; k < 512U; k++) {
++						u32 w = src_w[k * 2U];
++						dst_w[k] = w;
++						if (w & 0xc000c000U)
++							bad++;
++					}
++					dst_w[0] = dst_w[1];
++					out_samps += 512U;
++				}
++				dma_sync_single_for_device(mdev->dev, p, 4096U, DMA_FROM_DEVICE);
++				wc27_rx_desc[wc27_rx_tail].buf1 = cpu_to_le32(upper_32_bits(p) & 0xfU);
++				wc27_rx_desc[wc27_rx_tail].info = 0;
++				wmb();
++				WRITE_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl, cpu_to_le32(4096U << 16));
++				wc27_rx_cidx = wc27_rx_tail;
++				wc27_rx_tail = (wc27_rx_tail + 1U) & (ring_cnt - 1U);
++				reaped++;
++			}
++			wmb();
++			ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++		} else {
++			if (ktime_get_ns() > deadline_ns)
++				break;
++			cpu_relax();
++		}
++	}
++	t1_ns = ktime_get_ns();
++	preempt_enable();
++
++	/* Wait for RV32I cmd==3 completion ack before issuing stop MMIO writes */
++	for (tries = 0; tries < 2000; tries++) {
++		if (mt7925e_wc_mbox_rr(dev, 12) == seq)
++			break;
++		udelay(50);
++	}
++	enq_cnt = mt7925e_wc_mbox_rr(dev, 16);
++
++	wc_sdr_mmio_wr(dev, 0x82023090U, 0x00000400U);
++	wc_sdr_mmio_wr(dev, 0x88009004U, 0x00000000U);
++	wc_sdr_mmio_wr(dev, 0x88009028U, 0x00000400U);
++	wc27_burst_bytes = out_samps * 4U;
++
++	dev_info(mdev->dev,
++		 "WC MT7925 PSE-DMA: bw=%u pack6b=%u reaped=%u/%u enq=%u samps=%u bad=%u dur_us=%llu w0..3=%08x/%08x/%08x/%08x\n",
++		 bw, pack_6b ? 1U : 0U, reaped, n_frames, enq_cnt, out_samps, bad,
++		 (unsigned long long)div_u64(t1_ns - t0_ns, 1000U),
++		 wc27_burst_buf[0], wc27_burst_buf[1], wc27_burst_buf[2], wc27_burst_buf[3]);
++	if (reaped < n_frames) {
++		u32 t = wc27_rx_tail;
++		dev_info(mdev->dev,
++			 "WC MT7925 STALL: tail=%u cidx=%u didx=%u glo=%08x desc[t]=%08x/%08x/%08x/%08x desc[t-1]=%08x/%08x/%08x/%08x\n",
++			 t, ops->rr(mdev, 0x0d4508), ops->rr(mdev, 0x0d450c), ops->rr(mdev, 0x0d4208),
++			 le32_to_cpu(wc27_rx_desc[t].buf0), le32_to_cpu(wc27_rx_desc[t].ctrl),
++			 le32_to_cpu(wc27_rx_desc[t].buf1), le32_to_cpu(wc27_rx_desc[t].info),
++			 le32_to_cpu(wc27_rx_desc[(t - 1U) & 127U].buf0),
++			 le32_to_cpu(wc27_rx_desc[(t - 1U) & 127U].ctrl),
++			 le32_to_cpu(wc27_rx_desc[(t - 1U) & 127U].buf1),
++			 le32_to_cpu(wc27_rx_desc[(t - 1U) & 127U].info));
++	}
++
++	return 0;
++}
++
++static ssize_t wc27_iq_burst_read(struct file *file, char __user *ubuf,
++				  size_t count, loff_t *ppos)
++{
++	ssize_t ret;
++
++	if (!wc_sdr_dev)
++		return -ENODEV;
++	mutex_lock(&wc27_burst_lock);
++	if (*ppos == 0) {
++		int cap_ret = is_mt7927(&wc_sdr_dev->mt76) ?
++			      wc27_capture_burst(wc_sdr_dev) :
++			      wc25_capture_burst(wc_sdr_dev);
++		if (cap_ret) {
++			mutex_unlock(&wc27_burst_lock);
++			return cap_ret;
++		}
++	}
++	if (wc27_direct_ring) {
++		loff_t pos = *ppos;
++		size_t avail, copied = 0;
++		struct mt76_dev *mdev = &wc_sdr_dev->mt76;
++		const struct mt76_bus_ops *ops = wc_sdr_dev->bus_ops;
++
++		if (pos < 0) {
++			ret = -EINVAL;
++		} else if (pos >= wc27_burst_bytes || !count) {
++			ret = 0;
++		} else {
++			avail = min_t(size_t, count, (size_t)(wc27_burst_bytes - pos));
++			ret = 0;
++			while (copied < avail) {
++				u32 s = (u32)((pos + copied) >> 13);
++				u32 off = (u32)((pos + copied) & 8191U);
++				size_t len = min_t(size_t, avail - copied, 8192U - off);
++				u32 idx = (wc27_direct_start + s) & (WC27_DMA_RING_CNT - 1U);
++
++				if (off == 0)
++					dma_sync_single_for_cpu(mdev->dev, wc27_rx_slot_dma[idx],
++								8192U, DMA_FROM_DEVICE);
++				if (copy_to_user(ubuf + copied, (const u8 *)wc27_rx_slot[idx] + off, len)) {
++					ret = -EFAULT;
++					break;
++				}
++				copied += len;
++				if (off + len == 8192U && s == wc27_direct_rearmed) {
++					dma_sync_single_for_device(mdev->dev, wc27_rx_slot_dma[idx],
++								   8192U, DMA_FROM_DEVICE);
++					wc27_rx_desc[idx].ctrl = cpu_to_le32(8192U << 16);
++					wc27_rx_cidx = idx;
++					wc27_rx_tail = (idx + 1U) & (WC27_DMA_RING_CNT - 1U);
++					wc27_direct_rearmed++;
++				}
++			}
++			if (ret == 0) {
++				*ppos = pos + copied;
++				ret = copied;
++			}
++			if (wc27_direct_rearmed >= wc27_direct_chunks) {
++				wmb();
++				ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++				wc27_direct_ring = false;
++			}
++		}
++	} else {
++		ret = (wc27_burst_buf && wc27_burst_bytes) ?
++		      simple_read_from_buffer(ubuf, count, ppos, wc27_burst_buf, wc27_burst_bytes) :
++		      -ENODATA;
++	}
++	mutex_unlock(&wc27_burst_lock);
++	return ret;
++}
++
++static const struct file_operations wc27_iq_burst_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc27_iq_burst_read,
++	.llseek = default_llseek,
++};
++
++static ssize_t wc_iq_live_read(struct file *file, char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	static const u32 cbw_lut[4] = { 0xa3000000, 0x92000000, 0x81000000, 0x80000000 };
++	u32 r = wc_sdr_rate & 3;
++	int i;
++
++	if (*ppos == 0 && wc_sdr_dev && is_mt7927(&wc_sdr_dev->mt76)) {
++		u32 sbw = READ_ONCE(wc_snap_bw);
++		int ret = (sbw == 3U || sbw == 4U) ?
++			  wc27_capture_umac_snap(wc_sdr_dev, sbw) :
++			  wc27_capture_iq(wc_sdr_dev);
++		if (ret)
++			return ret;
++	} else if (*ppos == 0 && wc_sdr_dev) {
++		u32 seq = ++wc_sdr_seq;
++		if (!seq) seq = ++wc_sdr_seq;
++		mt7925e_wc_mbox_wr(wc_sdr_dev, 4, 0x00200014 | (r << 16));
++		mt7925e_wc_mbox_wr(wc_sdr_dev, 8, cbw_lut[r]);
++		mt7925e_wc_mbox_wr(wc_sdr_dev, 0, seq);
++		for (i = 0; i < 200; i++) {
++			if (mt7925e_wc_mbox_rr(wc_sdr_dev, 12) == seq)
++				break;
++			udelay(50);
++		}
++		mt7925e_wc_dlm_read16k(wc_sdr_dev);
++	}
++	return simple_read_from_buffer(ubuf, count, ppos, wc_iq_buf, sizeof(wc_iq_buf));
++}
++
++
++static u32 wc_sdr_last_val;
++static ssize_t wc_sdr_rw_write(struct file *file, const char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	char buf[64];
++	char op = 0;
++	u32 addr = 0, val = 0, seq;
++	int n, i;
++
++	if (!wc_sdr_dev || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = 0;
++	n = sscanf(buf, "%c %x %x", &op, &addr, &val);
++	if (n < 2)
++		return -EINVAL;
++	if (is_mt7927(&wc_sdr_dev->mt76)) {
++		if ((addr >> 24) == 0x99U) {
++			u32 v = val;
++			int ret = mt7925_mcu_regval(wc_sdr_dev, addr, &v,
++						    (op == 'w' || op == 'H') && n >= 3);
++			if (ret)
++				return ret;
++			wc_sdr_last_val = v;
++			return count;
++		}
++		if (addr & 3U)
++			return -EINVAL;
++		if (op == 'H' && n >= 3) {
++			wc27_wr(wc_sdr_dev, addr, val);
++			wc_sdr_last_val = wc27_rr(wc_sdr_dev, addr);
++		} else {
++			wc_sdr_last_val = wc27_rr(wc_sdr_dev, addr);
++		}
++		return count;
++	}
++	seq = ++wc_sdr_seq;
++	if (!seq) seq = ++wc_sdr_seq;
++	mt7925e_wc_mbox_wr(wc_sdr_dev, 8, addr);
++	if (op == 'w' && n >= 3) {
++		mt7925e_wc_mbox_wr(wc_sdr_dev, 16, val);
++		mt7925e_wc_mbox_wr(wc_sdr_dev, 4, 2);
++	} else {
++		mt7925e_wc_mbox_wr(wc_sdr_dev, 4, 1);
++	}
++	mt7925e_wc_mbox_wr(wc_sdr_dev, 0, seq);
++	for (i = 0; i < 200; i++) {
++		if (mt7925e_wc_mbox_rr(wc_sdr_dev, 12) == seq)
++			break;
++		udelay(50);
++	}
++	wc_sdr_last_val = mt7925e_wc_mbox_rr(wc_sdr_dev, 16);
++	return count;
++}
++
++static ssize_t wc_sdr_rw_read(struct file *file, char __user *ubuf,
++			      size_t count, loff_t *ppos)
++{
++	char out[32];
++	int len = scnprintf(out, sizeof(out), "0x%08x\n", wc_sdr_last_val);
++	return simple_read_from_buffer(ubuf, count, ppos, out, len);
++}
++
++
++static u32 wc_sdr_cur_freq_mhz;
++static u32 wc_sdr_last_ca4;
++
++static u32 wc_sdr_mmio_rr(struct mt792x_dev *dev, u32 addr)
++{
++	u32 seq = ++wc_sdr_seq;
++	int i;
++
++	if (!seq)
++		seq = ++wc_sdr_seq;
++	mt7925e_wc_mbox_wr(dev, 8, addr);
++	mt7925e_wc_mbox_wr(dev, 4, 1);
++	mt7925e_wc_mbox_wr(dev, 0, seq);
++	for (i = 0; i < 200; i++) {
++		if (mt7925e_wc_mbox_rr(dev, 12) == seq)
++			break;
++		udelay(20);
++	}
++	return mt7925e_wc_mbox_rr(dev, 16);
++}
++
++static void wc_sdr_mmio_wr(struct mt792x_dev *dev, u32 addr, u32 val)
++{
++	u32 seq = ++wc_sdr_seq;
++	int i;
++
++	if (!seq)
++		seq = ++wc_sdr_seq;
++	mt7925e_wc_mbox_wr(dev, 8, addr);
++	mt7925e_wc_mbox_wr(dev, 16, val);
++	mt7925e_wc_mbox_wr(dev, 4, 2);
++	mt7925e_wc_mbox_wr(dev, 0, seq);
++	for (i = 0; i < 200; i++) {
++		if (mt7925e_wc_mbox_rr(dev, 12) == seq)
++			break;
++		udelay(20);
++	}
++}
++
++static u32 wc_sdr_rf_xfer(struct mt792x_dev *dev, u32 port, u32 reg, u32 val, bool is_read)
++{
++	const u32 base = 0x7c098000;
++	u32 cmd = base + ((port == 5) ? 0x50 : 0x10);
++	u32 busy = (port == 5) ? BIT(5) : BIT(1);
++	u32 ctrl;
++	int t;
++
++	for (t = 0; t < 50; t++) {
++		if (!(wc_sdr_mmio_rr(dev, base) & busy))
++			break;
++		udelay(5);
++	}
++	ctrl = (wc_sdr_mmio_rr(dev, cmd) & 0xffff0000U) |
++	       (port << 13) | (reg & 0xfffU) | (is_read ? 0x1000U : 0U);
++	wc_sdr_mmio_wr(dev, cmd, ctrl);
++	wc_sdr_mmio_wr(dev, cmd + 4, is_read ? 0U : val);
++	for (t = 0; t < 50; t++) {
++		if (!(wc_sdr_mmio_rr(dev, base) & busy))
++			break;
++		udelay(5);
++	}
++	return is_read ? wc_sdr_mmio_rr(dev, cmd + 8) : 0;
++}
++
++static bool wc_sdr_in_2g;
++static bool wc_sdr_saved_56_valid;
++static const u32 wc_sdr_fe_regs[8] = {
++	0x002, 0x021, 0x1e1, 0x1e3, 0x1e8, 0x451, 0x460, 0x467
++};
++static const u32 wc_sdr_fe_2g[8] = {
++	0x03300000, 0xa0000000, 0xc1f83f3f, 0x00000854,
++	0x00000000, 0x11445002, 0x000011c4, 0x1e500000
++};
++static u32 wc_sdr_fe_56_p0[8] = {
++	0x02200000, 0xf0000000, 0xf1f83f3f, 0x000009d4,
++	0x00000000, 0x11444002, 0x00001fbf, 0x1e320000
++};
++static u32 wc_sdr_fe_56_p1[8] = {
++	0x02200000, 0xf0000000, 0xc1fb3f3f, 0x000009d4,
++	0x00000003, 0x11444002, 0x00000069, 0x00000000
++};
++
++static int wc_sdr_tune_mhz(struct mt792x_dev *dev, u32 freq_mhz)
++{
++	u32 ref_mhz, cal, n_int, rem, n_frac;
++	u32 o80, o81, o85;
++	int i;
++
++	if (freq_mhz >= 2400 && freq_mhz <= 2500) {
++		if (!wc_sdr_in_2g) {
++			if (!wc_sdr_saved_56_valid) {
++				for (i = 0; i < 8; i++) {
++					wc_sdr_fe_56_p0[i] = wc_sdr_rf_xfer(dev, 0, wc_sdr_fe_regs[i], 0, true);
++					wc_sdr_fe_56_p1[i] = wc_sdr_rf_xfer(dev, 1, wc_sdr_fe_regs[i], 0, true);
++				}
++				wc_sdr_saved_56_valid = true;
++			}
++			for (i = 0; i < 8; i++)
++				wc_sdr_rf_xfer(dev, 1, wc_sdr_fe_regs[i], wc_sdr_fe_2g[i], false);
++			/* Enable Port 0 2.4 GHz RXFE (ICAP0 reads WF0/Port 0) */
++			wc_sdr_rf_xfer(dev, 0, 0x002, 0x03300000, false);
++			wc_sdr_rf_xfer(dev, 0, 0x021, 0xf0000000, false);
++			wc_sdr_rf_xfer(dev, 0, 0x1e3, 0x000009d4, false);
++			wc_sdr_rf_xfer(dev, 0, 0x460, 0x00001f3e, false);
++			wc_sdr_rf_xfer(dev, 0, 0x467, 0x1fe70000, false);
++			wc_sdr_in_2g = true;
++		}
++		ref_mhz = 30;
++		cal = (freq_mhz * 16 + 1) / 3;
++		n_int = freq_mhz / ref_mhz;
++		rem = freq_mhz % ref_mhz;
++		n_frac = (u32)div_u64(((u64)rem << 24) + (ref_mhz / 2), ref_mhz);
++
++		wc_sdr_rf_xfer(dev, 0, 0xaeb, (n_int << 20) | (cal & 0xffffU), false);
++		wc_sdr_rf_xfer(dev, 0, 0xaea, 0x80000000U | (n_frac & 0x00ffffffU), false);
++
++		o80 = wc_sdr_rf_xfer(dev, 0, 0xb80, 0, true);
++		o81 = wc_sdr_rf_xfer(dev, 0, 0xb81, 0, true);
++		o85 = wc_sdr_rf_xfer(dev, 0, 0xb85, 0, true);
++		wc_sdr_rf_xfer(dev, 0, 0xb81, 0x1, false);
++		wc_sdr_rf_xfer(dev, 0, 0xb80, o80 | 0x60000000U, false);
++		wc_sdr_rf_xfer(dev, 0, 0xb85, o85 | 1U, false);
++		usleep_range(800, 1200);
++		wc_sdr_rf_xfer(dev, 0, 0xb80, o80, false);
++		wc_sdr_rf_xfer(dev, 0, 0xb85, o85, false);
++		wc_sdr_rf_xfer(dev, 0, 0xb81, o81, false);
++
++		wc_sdr_cur_freq_mhz = freq_mhz;
++		wc_sdr_last_ca4 = wc_sdr_rf_xfer(dev, 0, 0x080, 0, true);
++		return 0;
++	}
++
++	if (wc_sdr_in_2g) {
++		for (i = 0; i < 8; i++) {
++			wc_sdr_rf_xfer(dev, 0, wc_sdr_fe_regs[i], wc_sdr_fe_56_p0[i], false);
++			wc_sdr_rf_xfer(dev, 1, wc_sdr_fe_regs[i], wc_sdr_fe_56_p1[i], false);
++		}
++		wc_sdr_in_2g = false;
++	}
++
++	if (freq_mhz >= 5925 && freq_mhz <= 7200) {
++		wc_sdr_rf_xfer(dev, 0, 0x451, 0x11445002, false);
++		wc_sdr_rf_xfer(dev, 1, 0x451, 0x11445002, false);
++		wc_sdr_rf_xfer(dev, 1, 0xa40, 0x00100010, false);
++		wc_sdr_rf_xfer(dev, 1, 0xa44, 0x0004c300, false);
++		ref_mhz = 60;
++		cal = (freq_mhz * 8 + 1) / 3;
++	} else if (freq_mhz >= 5150 && freq_mhz < 5925) {
++		wc_sdr_rf_xfer(dev, 0, 0x451, 0x11444002, false);
++		wc_sdr_rf_xfer(dev, 1, 0x451, 0x11444002, false);
++		wc_sdr_rf_xfer(dev, 1, 0xa40, 0x00000011, false);
++		wc_sdr_rf_xfer(dev, 1, 0xa44, 0x0004e300, false);
++		ref_mhz = 50;
++		cal = (freq_mhz * 16 + 2) / 5;
++	} else {
++		return -EINVAL;
++	}
++
++	n_int = freq_mhz / ref_mhz;
++	rem = freq_mhz % ref_mhz;
++	n_frac = (u32)div_u64(((u64)rem << 24) + (ref_mhz / 2), ref_mhz);
++
++	wc_sdr_rf_xfer(dev, 1, 0xa4b, (n_int << 20) | (cal & 0xffffU), false);
++	wc_sdr_rf_xfer(dev, 1, 0xa4a, 0x80000000U | (n_frac & 0x00ffffffU), false);
++
++	o80 = wc_sdr_rf_xfer(dev, 1, 0xb80, 0, true);
++	o81 = wc_sdr_rf_xfer(dev, 1, 0xb81, 0, true);
++	o85 = wc_sdr_rf_xfer(dev, 1, 0xb85, 0, true);
++	wc_sdr_rf_xfer(dev, 1, 0xb81, 0x1, false);
++	wc_sdr_rf_xfer(dev, 1, 0xb80, o80 | 0x60000000U, false);
++	wc_sdr_rf_xfer(dev, 1, 0xb85, o85 | 1U, false);
++	usleep_range(800, 1200);
++	wc_sdr_rf_xfer(dev, 1, 0xb80, o80, false);
++	wc_sdr_rf_xfer(dev, 1, 0xb85, o85, false);
++	wc_sdr_rf_xfer(dev, 1, 0xb81, o81, false);
++
++	wc_sdr_cur_freq_mhz = freq_mhz;
++	wc_sdr_last_ca4 = wc_sdr_rf_xfer(dev, 1, 0xca4, 0, true);
++	return 0;
++}
++
++static bool wc27_ca4_locked(u32 ca4)
++{
++	/* Valid MT7927 VCO lock: bit 16 set, non-zero VCO cap [31:20], bit 1 clear. */
++	return (ca4 & 0x00010000U) && (ca4 >> 20) && !(ca4 & 0x2U);
++}
++
++static int wc27_vco_kick(struct mt792x_dev *dev, u32 port, const u32 *b8x)
++{
++	int ret;
++
++	wc27_rf_wr(dev, port, 0xb81, 0x1, false);
++	wc27_rf_wr(dev, port, 0xb80, b8x[0] | 0x60000000U, false);
++	ret = wc27_rf_wr(dev, port, 0xb85, b8x[2] | 1U, true);
++	if (ret)
++		return ret;
++	usleep_range(800, 1000);
++	wc27_rf_wr(dev, port, 0xb80, b8x[0], false);
++	wc27_rf_wr(dev, port, 0xb85, b8x[2], false);
++	return wc27_rf_wr(dev, port, 0xb81, b8x[1], true);
++}
++
++static int wc27_tune_mhz(struct mt792x_dev *dev, u32 freq_mhz)
++{
++	u32 port, ref_mhz, cal, n_int, rem, n_frac, ca4 = 0;
++	u32 *b8x;
++	bool *b8x_valid;
++	int ret, attempt;
++
++	dev->pm.enable = false;
++	__mt792x_mcu_drv_pmctrl(dev);
++
++	if (freq_mhz >= 2400 && freq_mhz <= 2500) {
++		port = 0;
++		b8x = wc27_p0_b8x;
++		b8x_valid = &wc27_p0_b8x_valid;
++		wc27_rf_wr(dev, 0, 0xa40, 0x00000015, false);
++		wc27_rf_wr(dev, 0, 0xa44, 0x00049600, false);
++		wc27_last_band = 2;
++		n_int = (freq_mhz * 2U) / 65U;
++		rem = (freq_mhz * 2U) % 65U;
++		n_frac = (u32)div_u64(((u64)rem << 24) + 32U, 65U);
++		cal = (freq_mhz * 32U + 6U) / 5U;
++	} else if (freq_mhz >= 5925 && freq_mhz <= 7125) {
++		port = 2;
++		b8x = wc27_p2_b8x;
++		b8x_valid = &wc27_p2_b8x_valid;
++		wc27_rf_wr(dev, 2, 0x1e1, 0xc1f83f3f, false);
++		wc27_rf_wr(dev, 2, 0x1e8, 0x00000004, false);
++		wc27_rf_wr(dev, 2, 0xa40, 0x00100014, false);
++		wc27_rf_wr(dev, 2, 0xa44, 0x00047500, false);
++		wc27_rf_wr(dev, 2, 0xa52, 0x02070401, false);
++		wc27_rf_wr(dev, 2, 0xa5a, 0x4004040c, false);
++		wc27_rf_wr(dev, 2, 0xa5b, 0x03000003, false);
++		wc27_rf_wr(dev, 2, 0xa63, 0x10000000, false);
++		wc27_rf_wr(dev, 2, 0xbc6, 0x00682428, false);
++		wc27_last_band = 6;
++		ref_mhz = 208;
++		cal = freq_mhz * 2U + 1U;
++		n_int = freq_mhz / ref_mhz;
++		rem = freq_mhz % ref_mhz;
++		n_frac = (u32)div_u64(((u64)rem << 24) + (ref_mhz / 2U), ref_mhz);
++	} else if (freq_mhz >= 5150 && freq_mhz < 5925) {
++		port = 2;
++		b8x = wc27_p2_b8x;
++		b8x_valid = &wc27_p2_b8x_valid;
++		if (freq_mhz >= 5500 && freq_mhz <= 5660) {
++			wc27_rf_wr(dev, 2, 0x1e1, 0xc1fa3f3f, false);
++			wc27_rf_wr(dev, 2, 0x1e8, 0x00000002, false);
++		} else {
++			wc27_rf_wr(dev, 2, 0x1e1, 0xc1fb3f3f, false);
++			wc27_rf_wr(dev, 2, 0x1e8, 0x00000003, false);
++		}
++		wc27_rf_wr(dev, 2, 0xa40, 0x00000015, false);
++		wc27_rf_wr(dev, 2, 0xa44, 0x00046500, false);
++		wc27_rf_wr(dev, 2, 0xa52, 0x020a0700, false);
++		wc27_rf_wr(dev, 2, 0xa5a, 0x40020309, false);
++		wc27_rf_wr(dev, 2, 0xa5b, 0x07000103, false);
++		wc27_rf_wr(dev, 2, 0xa63, 0x40000000, false);
++		wc27_rf_wr(dev, 2, 0xbc6, 0x00501bd0, false);
++		wc27_last_band = 5;
++		ref_mhz = 52;
++		cal = freq_mhz * 4U + 1U;
++		n_int = freq_mhz / ref_mhz;
++		rem = freq_mhz % ref_mhz;
++		n_frac = (u32)div_u64(((u64)rem << 24) + (ref_mhz / 2U), ref_mhz);
++	} else {
++		return -EINVAL;
++	}
++
++	if (!*b8x_valid) {
++		ret = wc27_rf_rd(dev, port, 0xb80, &b8x[0]);
++		if (ret)
++			return ret;
++		ret = wc27_rf_rd(dev, port, 0xb81, &b8x[1]);
++		if (ret)
++			return ret;
++		ret = wc27_rf_rd(dev, port, 0xb85, &b8x[2]);
++		if (ret)
++			return ret;
++		*b8x_valid = true;
++	}
++
++	wc27_rf_wr(dev, port, 0xa4b, (n_int << 20) | (cal & 0xffffU), false);
++	wc27_rf_wr(dev, port, 0xa4a, 0x80000000U | (n_frac & 0x00ffffffU), false);
++
++	for (attempt = 0; attempt < 2; attempt++) {
++		ret = wc27_vco_kick(dev, port, b8x);
++		if (ret)
++			return ret;
++		ret = wc27_rf_rd(dev, port, 0xca4, &ca4);
++		if (ret)
++			return ret;
++		wc_sdr_last_ca4 = ca4;
++		if (wc27_ca4_locked(ca4))
++			break;
++	}
++	if (!wc27_ca4_locked(ca4))
++		return -EAGAIN;
++
++	wc_sdr_cur_freq_mhz = freq_mhz;
++	return 0;
++}
++
++static ssize_t wc_sdr_freq_write(struct file *file, const char __user *ubuf,
++				 size_t count, loff_t *ppos)
++{
++	char buf[32];
++	u32 freq_mhz = 0;
++	int ret;
++
++	if (!wc_sdr_dev || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = 0;
++	if (kstrtou32(strim(buf), 10, &freq_mhz))
++		return -EINVAL;
++	ret = is_mt7927(&wc_sdr_dev->mt76) ?
++	      wc27_tune_mhz(wc_sdr_dev, freq_mhz) :
++	      wc_sdr_tune_mhz(wc_sdr_dev, freq_mhz);
++	return ret ? ret : count;
++}
++
++static ssize_t wc_sdr_freq_read(struct file *file, char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	char out[48];
++	int len = scnprintf(out, sizeof(out), "%u 0x%08x\n",
++			    wc_sdr_cur_freq_mhz, wc_sdr_last_ca4);
++	return simple_read_from_buffer(ubuf, count, ppos, out, len);
++}
++
++static const struct file_operations wc_sdr_freq_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc_sdr_freq_read,
++	.write = wc_sdr_freq_write,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations wc_sdr_rw_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc_sdr_rw_read,
++	.write = wc_sdr_rw_write,
++	.llseek = default_llseek,
++};
++
++static ssize_t wc_sdr_rate_msps_read(struct file *file, char __user *ubuf,
++				     size_t count, loff_t *ppos)
++{
++	char out[32];
++	u32 r = wc_sdr_rate & 3U;
++	/* Honest hardware-measured complex sample rate in Msps:
++	 * MT7925 ICAP0: 160 >> r (160/80/40/20 Msps).
++	 * MT7927 ICAP1: measured ~60 Msps at d448=0x00230014 (rate=0),
++	 * halving per rate step (2x/4x/8x sample repeat). Never report
++	 * unproven 320 Msps. */
++	u32 base_msps = (wc_sdr_dev && is_mt7927(&wc_sdr_dev->mt76)) ? 60U : 160U;
++	u32 msps = base_msps >> r;
++	if (wc_sdr_dev && is_mt7927(&wc_sdr_dev->mt76)) {
++		u32 sbw = READ_ONCE(wc_snap_bw);
++		if (sbw == 4U)
++			msps = 320U;
++		else if (sbw == 3U)
++			msps = 160U;
++	}
++	int len = scnprintf(out, sizeof(out), "%u\n", msps ? msps : 1U);
++
++	return simple_read_from_buffer(ubuf, count, ppos, out, len);
++}
++
++static const struct file_operations wc_sdr_rate_msps_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc_sdr_rate_msps_read,
++	.llseek = default_llseek,
++};
++
++static ssize_t wc_sdr_gain_read(struct file *file, char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	char out[64];
++	u32 agc = 0, ctrl = 0;
++	int len;
++
++	if (wc_sdr_dev && is_mt7927(&wc_sdr_dev->mt76)) {
++		agc = wc27_rr(wc_sdr_dev, 0x830a0004);
++		ctrl = wc27_rr(wc_sdr_dev, 0x830a0000);
++	}
++	len = scnprintf(out, sizeof(out), "agc=0x%08x ctrl=0x%08x\n", agc, ctrl);
++	return simple_read_from_buffer(ubuf, count, ppos, out, len);
++}
++
++static const struct file_operations wc_sdr_gain_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc_sdr_gain_read,
++	.llseek = default_llseek,
++};
++
++static const struct file_operations wc_iq_live_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc_iq_live_read,
++	.llseek = default_llseek,
++};
++
++
++static void mt7925e_wc_dlm_read16k(struct mt792x_dev *dev)
++{
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 l1, l2, page, i;
++
++	l1 = ops->rr(mdev, MT_HIF_REMAP_L1);
++	l2 = ops->rr(mdev, MT_HIF_REMAP_L2);
++	ops->rmw(mdev, MT_HIF_REMAP_L1, MT_HIF_REMAP_L1_MASK,
++		 MT_HIF_REMAP_BASE_L2);
++	for (page = 0; page < 4; page++) {
++		ops->wr(mdev, MT_HIF_REMAP_L2, 0x02220000 + page * 0x1000);
++		ops->rr(mdev, MT_HIF_REMAP_L1);
++		for (i = 0; i < 1024; i++)
++			wc_iq_buf[page * 1024 + i] = ops->rr(mdev, MT_HIF_REMAP_BASE_L1 + i * 4);
++	}
++	ops->wr(mdev, MT_HIF_REMAP_L2, l2);
++	ops->wr(mdev, MT_HIF_REMAP_L1, l1);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++	if (!wc_iq_dentry)
++		{ wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL); debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL, &wc_iq_live_fops, sizeof(wc_iq_buf)); debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL, &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES); debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops); debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops); debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL, &wc_sdr_rate_msps_fops); }
++}
++
++static void mt7925e_wc_nonce_read(struct mt792x_dev *dev, u32 words[10])
++{
++	const struct mt76_bus_ops *ops = dev->bus_ops;
++	struct mt76_dev *mdev = &dev->mt76;
++	u32 l1, l2, offset;
++	int i;
++
++	l1 = ops->rr(mdev, MT_HIF_REMAP_L1);
++	l2 = ops->rr(mdev, MT_HIF_REMAP_L2);
++	ops->rmw(mdev, MT_HIF_REMAP_L1, MT_HIF_REMAP_L1_MASK,
++		 MT_HIF_REMAP_BASE_L2);
++	ops->wr(mdev, MT_HIF_REMAP_L2, WC_NONCE_MAILBOX & ~0xfff);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++
++	offset = MT_HIF_REMAP_BASE_L1 + (WC_NONCE_MAILBOX & 0xfff);
++	for (i = 0; i < 10; i++)
++		words[i] = ops->rr(mdev, offset + 4 * i);
++
++	ops->wr(mdev, MT_HIF_REMAP_L2, l2);
++	ops->wr(mdev, MT_HIF_REMAP_L1, l1);
++	ops->rr(mdev, MT_HIF_REMAP_L1);
++}
++
++static int mt7925e_wc_nonce_probe(struct mt792x_dev *dev, bool force)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	const struct pci_dev *pdev = to_pci_dev(mdev->dev);
++	struct {
++		__le32 option;
++		__le32 addr;
++	} start_req = {
++		.option = cpu_to_le32(FW_START_OVERRIDE),
++		.addr = cpu_to_le32(WC_NONCE_ENTRY),
++	};
++	__le32 mailbox[4];
++	u32 words[10], challenge, expected;
++	int ret = 0, start_ret = 0, i, reset_ret;
++	bool passed = false;
++
++	if ((!force && !wc_nonce_trial) ||
++	    pdev->vendor != PCI_VENDOR_ID_MEDIATEK ||
++	    pdev->device != 0x7925)
++		return 0;
++
++	dev_info(mdev->dev, "WC nonce80: starting mode=%d len=%zu\n",
++		 wc_nonce_trial, sizeof(wc_nonce_text));
++	dev_info(mdev->dev, "WC nonce80: pre-restart misc=%08x\n", mt76_rr(dev, MT_CONN_ON_MISC));
++	if ((mt76_rr(dev, MT_CONN_ON_MISC) & MT_TOP_MISC_FW_STATE) != MT_TOP_MISC2_FW_PWR_ON)
++		mt76_connac_mcu_restart(mdev);
++	if (!mt76_poll_msec(dev, MT_CONN_ON_MISC, MT_TOP_MISC_FW_STATE,
++			    MT_TOP_MISC2_FW_PWR_ON, 1000)) {
++		dev_err(mdev->dev, "WC nonce80: loader not ready\n");
++		goto reset;
++	}
++	if (wc_nonce_trial == 1) {
++		ret = mt76_connac2_load_patch(mdev, mt792x_patch_name(dev));
++		if (ret) {
++			dev_err(mdev->dev, "WC nonce80: stock patch failed %d\n", ret);
++			goto reset;
++		}
++	}
++
++	if (wc_needle) challenge = wc_needle; else get_random_bytes(&challenge, sizeof(challenge));
++	expected = rol32(challenge, 7) ^ 0x973cf145;
++	mailbox[0] = cpu_to_le32(WC_NONCE_MAGIC);
++	mailbox[1] = cpu_to_le32(challenge);
++	mailbox[2] = cpu_to_le32(~expected);
++	mailbox[3] = 0;
++
++	ret = mt76_connac_mcu_init_download(mdev, WC_NONCE_MAILBOX,
++					    sizeof(mailbox),
++					    mt76_connac_mcu_gen_dl_mode(mdev, 0, false));
++	dev_info(mdev->dev, "WC nonce80: DLM target ret=%d\n", ret);
++	if (ret)
++		goto reset;
++	ret = __mt76_mcu_send_firmware(mdev, MCU_CMD(FW_SCATTER), mailbox,
++				      sizeof(mailbox), sizeof(mailbox));
++	if (ret)
++		goto reset;
++	mt7925e_wc_nonce_read(dev, words);
++	if (words[0] != WC_NONCE_MAGIC || words[1] != challenge ||
++	    words[2] != ~expected || words[3]) {
++		dev_err(mdev->dev, "WC nonce80: prestart mailbox mismatch %08x/%08x/%08x/%08x\n",
++			words[0], words[1], words[2], words[3]);
++		goto reset;
++	}
++
++	mt76_wr(dev, 0x54000808, 0x80000000);
++	ret = mt76_connac_mcu_init_download(mdev, WC_NONCE_ENTRY,
++					    sizeof(wc_nonce_text),
++					    mt76_connac_mcu_gen_dl_mode(mdev, 0, false));
++	dev_info(mdev->dev, "WC nonce80: ILM target (80B plain) ret=%d\n", ret);
++	if (ret)
++		goto reset;
++	ret = __mt76_mcu_send_firmware(mdev, MCU_CMD(FW_SCATTER),
++				      wc_nonce_text, sizeof(wc_nonce_text),
++				      sizeof(wc_nonce_text));
++	usleep_range(5000, 6000);
++	dev_info(mdev->dev, "WC nonce80: ILM scatter ret=%d pda808=%08x pda814=%08x\n",
++		 ret, mt76_rr(dev, 0x54000808), mt76_rr(dev, 0x54000814));
++	if (ret)
++		goto reset;
++
++	dev_info(mdev->dev, "WC nonce80: pre-start PC=%08x/%08x\n",
++		 mt76_rr(dev, 0x7c060204), mt76_rr(dev, 0x7c06020c));
++	/* Wait for FW_START response to see ROM status code, then read WM PC! */
++	start_ret = mt76_mcu_send_msg(mdev, MCU_CMD(FW_START_REQ), &start_req,
++				      sizeof(start_req), false);
++	dev_info(mdev->dev, "WC nonce80: post-start ret=%d misc=%08x r9008=%08x\n",
++		 start_ret, mt76_rr(dev, MT_CONN_ON_MISC), mt76_rr(dev, 0x88009008));
++	for (i = 0; i < 40; i++) {
++		usleep_range(10000, 15000);
++		mt7925e_wc_nonce_read(dev, words);
++		if (words[9] == 0xd04e25a5) {
++			mt7925e_wc_dlm_read16k(dev);
++			passed = true;
++			break;
++		}
++	}
++	dev_info(mdev->dev,
++		 "WC nonce80: RESULT=%s mbox2..9=%08x %08x %08x %08x %08x %08x %08x %08x\n",
++		 (words[9] == 0xd04e25a5) ? "PASS!!!" : "PARTIAL",
++		 words[2], words[3], words[4], words[5], words[6], words[7], words[8], words[9]);
++
++if (wc_nonce_trial == 3 && passed) {
++		wc_sdr_dev = dev;
++		if (!wc_iq_dentry)
++			{ wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL); debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL, &wc_iq_live_fops, sizeof(wc_iq_buf)); debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL, &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES); debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops); debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops); debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL, &wc_sdr_rate_msps_fops); }
++		dev_info(mdev->dev, "WC SDR: resident RV32I engine READY (/sys/kernel/debug/wc_mt7925_sdr/iq)\n");
++		return 1;
++	}
++reset:
++	napi_disable(&mdev->napi[MT_RXQ_MAIN]);
++	napi_disable(&mdev->napi[MT_RXQ_MCU]);
++	napi_disable(&mdev->tx_napi);
++	reset_ret = mt792x_wpdma_reset(dev, true);
++	napi_enable(&mdev->napi[MT_RXQ_MAIN]);
++	napi_enable(&mdev->napi[MT_RXQ_MCU]);
++	napi_enable(&mdev->tx_napi);
++	dev_info(mdev->dev, "WC nonce80: stock reset=%d\n", reset_ret);
++	return reset_ret;
++}
++
++
+ int mt7925e_mcu_init(struct mt792x_dev *dev)
+ {
+ 	static const struct mt76_mcu_ops mt7925_mcu_ops = {
+@@ -45,9 +1586,86 @@
+ 
+ 	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
+ 
++	wc_sdr_is_mt7927 = is_mt7927(&dev->mt76);
++	if (wc_nonce_trial && !wc_sdr_is_mt7927) {
++		err = mt7925e_wc_nonce_probe(dev, false);
++		if (err || wc_nonce_trial == 3)
++			return err;
++	}
++
+ 	err = mt7925_run_firmware(dev);
++	if (!err && wc_nonce_trial == 3 && wc_sdr_is_mt7927) {
++		struct dentry *stale = debugfs_lookup("wc_mt7925_sdr", NULL);
++		if (!IS_ERR_OR_NULL(stale)) {
++			debugfs_remove_recursive(stale);
++			dput(stale);
++		}
++		wc_sdr_dev = dev;
++		wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL);
++		debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL,
++					 &wc_iq_live_fops, sizeof(wc_iq_buf));
++		debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL,
++					 &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES);
++		debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops);
++		debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops);
++		debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL, &wc_sdr_rate_msps_fops);
++		debugfs_create_file("gain", 0444, wc_iq_dentry, NULL, &wc_sdr_gain_fops);
++		dev_info(dev->mt76.dev, "WC MT7927 SDR ready (/sys/kernel/debug/wc_mt7925_sdr/iq)\n");
++	}
+ 
+ 	mt76_queue_tx_cleanup(dev, dev->mt76.q_mcu[MT_MCUQ_FWDL], false);
+ 
+ 	return err;
+ }
++
++
++bool mt7925e_wc_is_sdr_mode(void)
++{
++	return wc_nonce_trial == 3 && !wc_sdr_is_mt7927;
++}
++
++void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev)
++{
++	if (wc_sdr_dev == dev)
++		wc_sdr_dev = NULL;
++	debugfs_remove_recursive(wc_iq_dentry);
++	wc_iq_dentry = NULL;
++	mutex_lock(&wc27_burst_lock);
++	vfree(wc27_burst_buf);
++	wc27_burst_buf = NULL;
++	wc27_burst_bytes = 0;
++	if (wc27_rx_desc) {
++		dma_free_coherent(dev->mt76.dev, WC27_DMA_RING_CNT * sizeof(*wc27_rx_desc),
++				  wc27_rx_desc, wc27_rx_desc_dma);
++		wc27_rx_desc = NULL;
++	}
++	{
++		u32 i;
++		for (i = 0; i < WC27_DMA_RING_CNT; i++) {
++			if (wc27_rx_slot[i]) {
++				dma_unmap_single(dev->mt76.dev, wc27_rx_slot_dma[i],
++						 8192U, DMA_FROM_DEVICE);
++				free_pages((unsigned long)wc27_rx_slot[i], 1);
++				wc27_rx_slot[i] = NULL;
++			}
++		}
++	}
++	{
++		u32 i;
++		for (i = 0; i < WC25_DMA_RING_CNT; i++) {
++			if (wc25_rx_slot[i]) {
++				dma_unmap_single(dev->mt76.dev, wc25_rx_slot_dma[i],
++						 4096U, DMA_FROM_DEVICE);
++				free_page((unsigned long)wc25_rx_slot[i]);
++				wc25_rx_slot[i] = NULL;
++			}
++		}
++	}
++	wc27_dma_inited = false;
++	wc27_direct_ring = false;
++	mutex_unlock(&wc27_burst_lock);
++	wc27_warmed_up = false;
++	wc27_last_band = 0;
++	wc27_p0_b8x_valid = false;
++	wc27_p2_b8x_valid = false;
++}

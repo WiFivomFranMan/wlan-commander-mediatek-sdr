@@ -1,0 +1,33 @@
+# Build outputs & local artifacts
+build/
+build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+*.bin
+*.elf
+*.raw
+*.img
+*.pcap
+*.pcapng
+*.mux
+*.iq
+
+# Fetched stock firmware blobs (never commit)
+firmware/blobs/
+
+# Editor / OS junk
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.vscode/
+.idea/

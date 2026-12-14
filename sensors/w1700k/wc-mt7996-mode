@@ -1,0 +1,160 @@
+#!/bin/sh
+# Mode/status controller for MT7996 tri-band Wi-Fi 7 & 320 Msps wideband SDR on W1700K.
+# Implements the standard WLAN Commander SDR JSON status contract (POSIX sh / BusyBox).
+
+set -eu
+export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
+
+MOD_DIR="${WC_MT7996_MOD_DIR:-/usr/local/lib/wc-mt7996-sdr}"
+FW_DIR="${WC_MT7996_FW_DIR:-$MOD_DIR/firmware}"
+DEV_PATH="${WC_MT7996_DEV_PATH:-/dev/w1700k-sdr}"
+FFT_BIN="${WC_MT7996_FFT_BIN:-/usr/sbin/wc-mt7996-fft}"
+
+PCI_DEV=""
+CHIP_ID=""
+
+for candidate in /sys/bus/pci/devices/*; do
+	[ -r "$candidate/vendor" ] || continue
+	[ "$(cat "$candidate/vendor" 2>/dev/null || true)" = "0x14c3" ] || continue
+	dev_id="$(cat "$candidate/device" 2>/dev/null || true)"
+	case "$dev_id" in
+		0x7990)
+			PCI_DEV="$candidate"
+			CHIP_ID="$dev_id"
+			break
+			;;
+		0x7991|0x7992)
+			if [ -z "$PCI_DEV" ]; then
+				PCI_DEV="$candidate"
+				CHIP_ID="$dev_id"
+			fi
+			;;
+	esac
+done
+
+get_phy() {
+	[ -n "$PCI_DEV" ] || return 0
+	if [ -d "$PCI_DEV/ieee80211" ]; then
+		ls "$PCI_DEV/ieee80211" 2>/dev/null | head -n 1 || true
+	fi
+}
+
+has_sdr_stack() {
+	[ -f "$MOD_DIR/w1700k_sdr.ko" ] &&
+	[ -f "$FW_DIR/w1700k_rom_patch.bin" ] &&
+	[ -f "$FW_DIR/w1700k_wm.bin" ] &&
+	[ -f "$FW_DIR/w1700k_dsp.bin" ] &&
+	[ -f "$FW_DIR/w1700k_wa.bin" ] &&
+	[ -x "$FFT_BIN" ]
+}
+
+cmd="${1:-status}"
+shift || true
+
+case "$cmd" in
+	status)
+		has_sdr="false"
+		has_320="false"
+		cont_iq="false"
+		cont_iq_msps=0
+
+		if has_sdr_stack; then
+			has_sdr="true"
+			has_320="true"
+			cont_iq="true"
+			cont_iq_msps=320
+		fi
+
+		phy="$(get_phy)"
+		if [ -c "$DEV_PATH" ]; then
+			mode="sdr"
+		elif [ -n "$phy" ]; then
+			mode="wifi7"
+		else
+			mode="unloaded"
+		fi
+
+		printf '{"wideband_160mhz_sdr":%s,"wideband_320mhz_sdr":%s,"sample_rate_msps":%d,"continuous_iq":%s,"continuous_iq_max_msps":%d,"chip":"mt7996","mode":"%s","phy":"%s","iq_path":"%s","fft_bin":"%s"}\n' \
+			"$has_sdr" "$has_320" "$cont_iq_msps" "$cont_iq" "$cont_iq_msps" "$mode" "$phy" "$DEV_PATH" "$FFT_BIN"
+		;;
+	sdr)
+		if ! has_sdr_stack; then
+			echo "w1700k_sdr.ko, firmware images, or wc-mt7996-fft helper are missing" >&2
+			exit 1
+		fi
+		if [ -f /etc/modules.d/mt7996e ] && ! grep -q "npu_enable=0" /etc/modules.d/mt7996e 2>/dev/null; then
+			echo "mt7996e npu_enable=0" > /etc/modules.d/mt7996e 2>/dev/null || true
+		fi
+		if [ ! -c "$DEV_PATH" ]; then
+			if lsmod | grep -q "^mt7996e "; then
+				rmmod mt7996e
+			fi
+			insmod "$MOD_DIR/w1700k_sdr.ko"
+			n=0
+			while [ ! -c "$DEV_PATH" ] && [ "$n" -lt 20 ]; do
+				sleep 1
+				n=$((n + 1))
+			done
+			if [ ! -c "$DEV_PATH" ]; then
+				echo "failed to bring up $DEV_PATH" >&2
+				exit 1
+			fi
+		fi
+		"$FFT_BIN" --init-only --device "$DEV_PATH" --fw-dir "$FW_DIR" >/dev/null
+		"$0" status
+		;;
+	wifi7|wifi)
+		if [ -c "$DEV_PATH" ]; then
+			pids="$(pidof wc-mt7996-fft 2>/dev/null || true)"
+			if [ -n "$pids" ]; then
+				kill -INT $pids 2>/dev/null || true
+				n=0
+				while pidof wc-mt7996-fft >/dev/null 2>&1 && [ "$n" -lt 25 ]; do
+					usleep 200000 2>/dev/null || sleep 1
+					n=$((n + 1))
+				done
+			fi
+			if [ -x "$FFT_BIN" ]; then
+				"$FFT_BIN" --reset --device "$DEV_PATH" >/dev/null 2>&1 || true
+			elif [ -x "$MOD_DIR/bin/mt7996-download" ]; then
+				"$MOD_DIR/bin/mt7996-download" "$DEV_PATH" --reset >/dev/null 2>&1 || true
+			fi
+			if lsmod | grep -q "^w1700k_sdr "; then
+				n=0
+				until rmmod w1700k_sdr 2>/dev/null; do
+					[ "$n" -lt 20 ] || { rmmod w1700k_sdr; exit 1; }
+					usleep 100000 2>/dev/null || sleep 1
+					n=$((n + 1))
+				done
+			fi
+		fi
+		if ! lsmod | grep -q "^mt7996e "; then
+			kver="$(uname -r)"
+			ko="/lib/modules/$kver/kernel/drivers/net/wireless/mediatek/mt76/mt7996/mt7996e.ko"
+			if [ ! -f "$ko" ]; then
+				ko="/lib/modules/$kver/mt7996e.ko"
+			fi
+			if [ -f "$ko" ]; then
+				insmod "$ko" npu_enable=0 2>/dev/null || insmod "$ko"
+			else
+				modprobe mt7996e
+			fi
+		fi
+		n=0
+		phy="$(get_phy)"
+		while [ -z "$phy" ] && [ "$n" -lt 10 ]; do
+			sleep 1
+			phy="$(get_phy)"
+			n=$((n + 1))
+		done
+		if [ -z "$phy" ]; then
+			echo "MT7996 Wi-Fi 7 PHY did not appear after loading mt7996e" >&2
+			exit 1
+		fi
+		"$0" status
+		;;
+	*)
+		echo "Usage: $0 {status|sdr|wifi7}" >&2
+		exit 2
+		;;
+esac

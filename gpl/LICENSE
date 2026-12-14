@@ -1,0 +1,14 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+This directory (`gpl/`) contains Linux kernel driver patches (`mt76`) and Linux kernel
+UAPI headers derived from or interfacing with the Linux kernel, licensed under the
+GNU General Public License version 2.0 (SPDX: `GPL-2.0-only`, and
+`GPL-2.0 WITH Linux-syscall-note` for `w1700k_sdr.h`).
+
+For the full text of the GNU General Public License v2.0, see:
+https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+https://spdx.org/licenses/GPL-2.0-only.html
+
+For the Linux-syscall-note exception, see:
+https://spdx.org/licenses/Linux-syscall-note.html

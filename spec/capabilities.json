@@ -1,0 +1,259 @@
+{
+  "schema": "wlan-commander-mediatek-sdr/capabilities/1",
+  "revision": 1,
+  "notes": "Single source of truth for Chip x Transport x Host SDR capabilities. 'status' MUST only be 'measured' when backed by a recorded hardware measurement under evidence/.",
+  "usb_device_ids": [
+    {
+      "vid": "0x0846",
+      "pid": "0x9072",
+      "chip": "mt7925u",
+      "product": "NETGEAR Nighthawk A9000",
+      "digital_chip": "0x7925",
+      "digital_revision": "0x8a00",
+      "firmware_dir": "firmware/a9000",
+      "capability_profiles": ["mt7925u-usb3-ungated", "mt7925u-usb2-gated"]
+    },
+    {
+      "vid": "0x0846",
+      "pid": "0x9060",
+      "chip": "mt7921au",
+      "product": "NETGEAR Nighthawk A8000",
+      "digital_chip": "0x7961",
+      "digital_revision": "0x8a10",
+      "firmware_dir": "third_party/birriasdr/firmware",
+      "capability_profiles": ["mt7921au-usb3-birriasdr"]
+    },
+    {
+      "vid": "0x0e8d",
+      "pid": "0x7961",
+      "chip": "mt7921au",
+      "product": "Generic MT7921AU / ALFA AWUS036AXML",
+      "digital_chip": "0x7961",
+      "digital_revision": "0x8a10",
+      "firmware_dir": "third_party/birriasdr/firmware",
+      "capability_profiles": ["mt7921au-usb3-birriasdr", "mt7921au-usb2-birriasdr"]
+    }
+  ],
+  "pci_device_ids": [
+    {
+      "vid": "0x14c3",
+      "pid": "0x7925",
+      "chip": "mt7925e",
+      "product": "MediaTek MT7925E PCIe",
+      "capability_profiles": ["mt7925e-pcie-gen2"]
+    },
+    {
+      "vid": "0x14c3",
+      "pid": "0x7927",
+      "chip": "mt7927",
+      "product": "MediaTek MT7927 / MT6639 PCIe",
+      "capability_profiles": ["mt7927-pcie-gen3"]
+    },
+    {
+      "vid": "0x14c3",
+      "pid": "0x6639",
+      "chip": "mt7927",
+      "product": "MediaTek MT6639 / MT7927 PCIe",
+      "capability_profiles": ["mt7927-pcie-gen3"]
+    },
+    {
+      "vid": "0x14c3",
+      "pid": "0x0738",
+      "chip": "mt7927",
+      "product": "MediaTek MT7927 OEM PCIe",
+      "capability_profiles": ["mt7927-pcie-gen3"]
+    },
+    {
+      "vid": "0x14c3",
+      "pid": "0x7922",
+      "chip": "mt7922",
+      "product": "MediaTek MT7922 PCIe",
+      "capability_profiles": ["mt7922-pcie-unimplemented"]
+    },
+    {
+      "vid": "0x14c3",
+      "pid": "0x7990",
+      "chip": "mt7996",
+      "product": "MediaTek MT7996 (W1700K AP)",
+      "capability_profiles": ["mt7996-w1700k-pcie-ondevice"]
+    }
+  ],
+  "profiles": [
+    {
+      "id": "mt7925u-usb3-ungated",
+      "chip": "mt7925u",
+      "transport": "usb3-superspeed",
+      "host_class": "desktop-or-sbc-usb3",
+      "status": "measured",
+      "firmware_kind": "custom_rv32i_ram_resident",
+      "firmware_source": "firmware/a9000",
+      "bands_ghz": ["2.4", "5", "6"],
+      "rates": [
+        { "rate_code": 0, "sample_rate_msps": 160, "usable_span_mhz": 120, "bytes_per_sample": 4, "chains": 1, "mode": "bulk_oneshot_sweep", "iq_format": "DenseRaw14" },
+        { "rate_code": 1, "sample_rate_msps": 80,  "usable_span_mhz": 80,  "bytes_per_sample": 4, "chains": 1, "mode": "continuous_circular", "iq_format": "DenseRaw14" },
+        { "rate_code": 2, "sample_rate_msps": 40,  "usable_span_mhz": 40,  "bytes_per_sample": 4, "chains": 1, "mode": "continuous_circular", "iq_format": "DenseRaw14" },
+        { "rate_code": 3, "sample_rate_msps": 20,  "usable_span_mhz": 20,  "bytes_per_sample": 8, "chains": 2, "mode": "continuous_circular", "iq_format": "DenseRaw14" }
+      ],
+      "gain_control": {
+        "phy_base": "0x83000000",
+        "supports_gain_hold": true,
+        "supports_lpf_override": true,
+        "register_restore_verified": true
+      },
+      "on_device_demod": false,
+      "evidence": "evidence/a9000-usb2-usb3-2026-12-14.md"
+    },
+    {
+      "id": "mt7925u-usb2-gated",
+      "chip": "mt7925u",
+      "transport": "usb2-high-speed",
+      "host_class": "sbc-usb2",
+      "status": "measured",
+      "firmware_kind": "custom_rv32i_ram_resident",
+      "firmware_source": "firmware/a9000",
+      "bands_ghz": ["2.4", "5", "6"],
+      "rates": [
+        { "rate_code": 2, "sample_rate_msps": 40, "usable_span_mhz": 40, "bytes_per_sample": 4, "chains": 1, "mode": "gated_oneshot_56pkt", "iq_format": "DenseRaw14", "recommended": true },
+        { "rate_code": 3, "sample_rate_msps": 20, "usable_span_mhz": 20, "bytes_per_sample": 8, "chains": 2, "mode": "gated_oneshot_56pkt", "iq_format": "DenseRaw14", "recommended": false }
+      ],
+      "gain_control": {
+        "phy_base": "0x83000000",
+        "supports_gain_hold": true,
+        "supports_lpf_override": true,
+        "register_restore_verified": true
+      },
+      "notes": "Requires MBOX_TAIL_DRAIN (0xA5000000 | 4000) in cmd 12 so final Bulk-IN frame drains before PSE re-init. 40 Msps single-chain 4 B/sample yields 3.71x decoded frame throughput over 20 Msps 2-chain 8 B/sample.",
+      "on_device_demod": false,
+      "evidence": "evidence/a9000-usb2-usb3-2026-12-14.md"
+    },
+    {
+      "id": "mt7921au-usb3-birriasdr",
+      "chip": "mt7921au",
+      "transport": "usb3-superspeed",
+      "host_class": "desktop-or-sbc-usb3",
+      "status": "experimental",
+      "firmware_kind": "birriasdr_nds32_rom_stream",
+      "firmware_source": "third_party/birriasdr/firmware",
+      "bands_ghz": ["2.4"],
+      "rates": [
+        { "sample_rate_msps": 40, "usable_span_mhz": 20, "bytes_per_sample": 4, "chains": 1, "mode": "streaming_finite", "iq_format": "Sc16" }
+      ],
+      "gain_control": {
+        "supports_gain_hold": true,
+        "supports_lpf_override": false,
+        "register_restore_verified": true
+      },
+      "notes": "2.4 GHz via BirriaSDR open NDS32 producer. 5/6 GHz OEM/raw80 patch is excluded from this kit until upstream GPL-3 source questions are resolved.",
+      "on_device_demod": true,
+      "evidence": null
+    },
+    {
+      "id": "mt7921au-usb2-birriasdr",
+      "chip": "mt7921au",
+      "transport": "usb2-high-speed",
+      "host_class": "sbc-usb2",
+      "status": "experimental",
+      "firmware_kind": "birriasdr_nds32_rom_stream",
+      "firmware_source": "third_party/birriasdr/firmware",
+      "bands_ghz": ["2.4"],
+      "rates": [
+        { "sample_rate_msps": 40, "usable_span_mhz": 20, "bytes_per_sample": 4, "chains": 1, "mode": "streaming_finite", "iq_format": "Sc16" }
+      ],
+      "gain_control": {
+        "supports_gain_hold": true,
+        "supports_lpf_override": false,
+        "register_restore_verified": false
+      },
+      "notes": "USB 2 sustained throughput and board qualification require separate physical measurement.",
+      "on_device_demod": true,
+      "evidence": null
+    },
+    {
+      "id": "mt7925e-pcie-gen2",
+      "chip": "mt7925e",
+      "transport": "pcie-gen2",
+      "host_class": "arm64-linux-sensor",
+      "status": "experimental",
+      "firmware_kind": "stock_plus_mt76_debugfs_patch",
+      "firmware_source": "gpl/mt7925-mt7927",
+      "bands_ghz": ["2.4", "5", "6"],
+      "rates": [
+        { "sample_rate_msps": 160, "usable_span_mhz": 160, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_snapshot", "iq_format": "DenseRaw14" }
+      ],
+      "gain_control": {
+        "phy_base": "0x83000000",
+        "supports_gain_hold": false,
+        "supports_lpf_override": false,
+        "register_restore_verified": false
+      },
+      "on_device_demod": true,
+      "evidence": null
+    },
+    {
+      "id": "mt7927-pcie-gen3",
+      "chip": "mt7927",
+      "transport": "pcie-gen3",
+      "host_class": "arm64-linux-sensor-pcie-gen3",
+      "status": "experimental",
+      "firmware_kind": "stock_mt7927_uni_cmd_0x30",
+      "firmware_source": "gpl/mt7925-mt7927",
+      "bands_ghz": ["2.4", "5", "6"],
+      "rates": [
+        { "sample_rate_msps": 160, "usable_span_mhz": 160, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_snapshot", "iq_format": "DenseRaw14" },
+        { "sample_rate_msps": 320, "usable_span_mhz": 320, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_snapshot", "iq_format": "DenseRaw14" }
+      ],
+      "host_constraints": [
+        "Allwinner A733 boards cannot run MT7927 due to host reference-clock hardware limitation (not a firmware issue)."
+      ],
+      "gain_control": {
+        "phy_base": "0x83000000",
+        "supports_gain_hold": false,
+        "supports_lpf_override": false,
+        "register_restore_verified": false
+      },
+      "on_device_demod": true,
+      "evidence": null
+    },
+    {
+      "id": "mt7922-pcie-unimplemented",
+      "chip": "mt7922",
+      "transport": "pcie-gen2",
+      "host_class": "arm64-linux-sensor",
+      "status": "unimplemented",
+      "firmware_kind": "none",
+      "firmware_source": null,
+      "bands_ghz": ["2.4", "5", "6"],
+      "rates": [],
+      "gain_control": {
+        "supports_gain_hold": false,
+        "supports_lpf_override": false,
+        "register_restore_verified": false
+      },
+      "notes": "Placeholder capability row; no MT7922 SDR backend is implemented.",
+      "on_device_demod": false,
+      "evidence": null
+    },
+    {
+      "id": "mt7996-w1700k-pcie-ondevice",
+      "chip": "mt7996",
+      "transport": "pcie-ap-internal",
+      "host_class": "w1700k-openwrt-ap",
+      "status": "experimental",
+      "firmware_kind": "external_w1700k_sdr_uapi_v5",
+      "firmware_source": "sensors/w1700k",
+      "bands_ghz": ["2.4", "5", "6"],
+      "rates": [
+        { "sample_rate_msps": 320, "usable_span_mhz": 320, "bytes_per_sample": 4, "chains": 1, "mode": "w1700k_char_dev_stream", "iq_format": "DenseRaw14" }
+      ],
+      "gain_control": {
+        "notes": "Separate MT7996 register map; do NOT assume MT7921 or MT7925 (0x83000000) gain-force register semantics.",
+        "supports_gain_hold": false,
+        "supports_lpf_override": false,
+        "register_restore_verified": false
+      },
+      "notes": "Designed for on-device FFT and frame processing over SSH so 320 Msps does not saturate the management link. External w1700k_sdr.ko and firmware binaries are excluded pending upstream license verification.",
+      "on_device_demod": true,
+      "evidence": null
+    }
+  ]
+}

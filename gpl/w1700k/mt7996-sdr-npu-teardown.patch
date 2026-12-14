@@ -1,0 +1,248 @@
+--- a/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
++++ b/drivers/net/wireless/mediatek/mt76/mt76_connac_mcu.h
+@@ -1347,6 +1347,7 @@
+ 	MCU_UNI_CMD_CHANNEL_SWITCH = 0x34,
+ 	MCU_UNI_CMD_THERMAL = 0x35,
+ 	MCU_UNI_CMD_VOW = 0x37,
++	MCU_UNI_CMD_PP = 0x38,
+ 	MCU_UNI_CMD_FIXED_RATE_TABLE = 0x40,
+ 	MCU_UNI_CMD_RSSI_MONITOR = 0x41,
+ 	MCU_UNI_CMD_TESTMODE_CTRL = 0x46,
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/pci.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/pci.c
+@@ -14,6 +14,9 @@
+ static LIST_HEAD(hif_list);
+ static DEFINE_SPINLOCK(hif_lock);
+ static u32 hif_idx;
++static bool npu_enable = true;
++module_param(npu_enable, bool, 0644);
++MODULE_PARM_DESC(npu_enable, "Enable Airoha NPU Wi-Fi offload");
+ 
+ static const struct pci_device_id mt7996_pci_device_table[] = {
+ 	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, MT7996_DEVICE_ID) },
+@@ -146,8 +149,9 @@
+ 	hif2 = mt7996_pci_init_hif2(pdev);
+ 	dev->hif2 = hif2;
+ 
+-	mt76_npu_init(mdev, pci_resource_start(pdev, 0),
+-		      pci_domain_nr(pdev->bus) ? 3 : 2);
++	if (npu_enable)
++		mt76_npu_init(mdev, pci_resource_start(pdev, 0),
++			      pci_domain_nr(pdev->bus) ? 3 : 2);
+ 
+ 	ret = mt7996_mmio_wed_init(dev, pdev, false, &irq);
+ 	if (ret < 0)
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/init.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/init.c
+@@ -526,6 +526,7 @@
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_MU_MIMO_AIR_SNIFFER);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_SET_SCAN_DWELL);
++	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_PUNCT);
+ 
+ 	if (mt7996_eeprom_has_background_radar(dev) &&
+ 	    (!mdev->dev->of_node ||
+@@ -1812,6 +1813,8 @@
+ {
+ 	int i;
+ 
++	mt76_npu_disable_irqs(&dev->mt76);
++	mt7996_npu_hw_stop(dev);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->wed_rro.work);
+ 	cancel_work_sync(&dev->reset_work);
+@@ -1822,6 +1825,7 @@
+ 	mt7996_coredump_unregister(dev);
+ 	mt76_unregister_device(&dev->mt76);
+ 	mt7996_wed_rro_free(dev);
++	mt7996_npu_hw_free(dev);
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.napi); i++) {
+ 		if (dev->mt76.napi[i].dev)
+ 			napi_disable(&dev->mt76.napi[i]);
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/main.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/main.c
+@@ -669,6 +669,10 @@
+ 	if (mphy->offchannel)
+ 		mt7996_mac_update_beacons(phy);
+ 
++	ret = mt7996_mcu_set_punct(phy);
++	if (ret)
++		goto out;
++
+ 	ret = mt7996_mcu_set_chan_info(phy, UNI_CHANNEL_SWITCH);
+ 	if (ret)
+ 		goto out;
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/mcu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/mcu.c
+@@ -3755,8 +3755,6 @@
+ 	/* force firmware operation mode into normal state,
+ 	 * which should be set before firmware download stage.
+ 	 */
+-	mt76_wr(dev, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
+-
+ 	ret = mt7996_driver_own(dev, 0);
+ 	if (ret)
+ 		return ret;
+@@ -3767,6 +3765,8 @@
+ 			return ret;
+ 	}
+ 
++	mt76_wr(dev, MT_SWDEF_MODE, MT_SWDEF_NORMAL_MODE);
++
+ 	ret = mt7996_load_firmware(dev);
+ 	if (ret)
+ 		return ret;
+@@ -4135,6 +4135,39 @@
+ 	return mt7996_mcu_rdd_cmd(dev, RDD_START, rdd_idx, region);
+ }
+ 
++
++int mt7996_mcu_set_punct(struct mt7996_phy *phy)
++{
++	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
++	struct mt7996_dev *dev = phy->dev;
++	struct {
++		u8 __rsv[4];
++
++		__le16 tag;
++		__le16 len;
++		u8 mgmt_mode;
++		u8 band_idx;
++		u8 force_bitmap_ctrl;
++		u8 auto_mode;
++		__le16 bitmap;
++		u8 csa_enable;
++		u8 __rsv2;
++	} __packed req = {
++		.tag = cpu_to_le16(UNI_CMD_PP_EN_CTRL),
++		.len = cpu_to_le16(sizeof(req) - 4),
++		.mgmt_mode = 1,
++		.band_idx = phy->mt76->band_idx,
++		.force_bitmap_ctrl = 2,
++		.bitmap = cpu_to_le16(chandef->punctured),
++	};
++
++	if (chandef->chan->band == NL80211_BAND_2GHZ)
++		return 0;
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_WM_UNI_CMD(PP),
++				 &req, sizeof(req), false);
++}
++
+ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag)
+ {
+ 	static const u8 ch_band[] = {
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/mcu.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/mcu.h
+@@ -1034,6 +1034,10 @@
+ };
+ 
+ enum {
++	UNI_CMD_PP_EN_CTRL,
++};
++
++enum {
+ 	UNI_CMD_THERMAL_PROTECT_ENABLE = 0x6,
+ 	UNI_CMD_THERMAL_PROTECT_DISABLE,
+ 	UNI_CMD_THERMAL_PROTECT_DUTY_CONFIG,
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/npu.c
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/npu.c
+@@ -562,6 +562,9 @@
+ 
+ 	BUILD_BUG_ON(ARRAY_SIZE(dev->npu_txd_addr) % 3);
+ 
++	if (!mt76_npu_device_active(&dev->mt76))
++		return 0;
++
+ 	for (i = 0; i < ARRAY_SIZE(dev->npu_txd_addr); i += 3) {
+ 		int band = i && is_mt7996(&dev->mt76) ? MT_BAND2 : MT_BAND0;
+ 		u32 size = is_mt7996(&dev->mt76) ? band == MT_BAND2
+@@ -569,18 +572,25 @@
+ 						 : MT7996_NPU_RX_RING_SIZE / 2
+ 						 : MT7996_TX_RING_SIZE;
+ 
+-		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * size,
+-					 &dev->npu_txd_addr[i], GFP_KERNEL))
++		dev->npu_txd_size[i] = 256 * size;
++		dev->npu_txd_ptr[i] = dmam_alloc_coherent(dev->mt76.dma_dev,
++							  dev->npu_txd_size[i],
++							  &dev->npu_txd_addr[i], GFP_KERNEL);
++		if (!dev->npu_txd_ptr[i])
+ 			return -ENOMEM;
+ 
+-		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * size,
+-					 &dev->npu_txd_addr[i + 1],
+-					 GFP_KERNEL))
++		dev->npu_txd_size[i + 1] = 256 * size;
++		dev->npu_txd_ptr[i + 1] = dmam_alloc_coherent(dev->mt76.dma_dev,
++							      dev->npu_txd_size[i + 1],
++							      &dev->npu_txd_addr[i + 1], GFP_KERNEL);
++		if (!dev->npu_txd_ptr[i + 1])
+ 			return -ENOMEM;
+ 
+-		if (!dmam_alloc_coherent(dev->mt76.dma_dev, 256 * 1024,
+-					 &dev->npu_txd_addr[i + 2],
+-					 GFP_KERNEL))
++		dev->npu_txd_size[i + 2] = 256 * 1024;
++		dev->npu_txd_ptr[i + 2] = dmam_alloc_coherent(dev->mt76.dma_dev,
++							      dev->npu_txd_size[i + 2],
++							      &dev->npu_txd_addr[i + 2], GFP_KERNEL);
++		if (!dev->npu_txd_ptr[i + 2])
+ 			return -ENOMEM;
+ 	}
+ 
+@@ -629,3 +639,16 @@
+ 
+ 	return err;
+ }
++
++void mt7996_npu_hw_free(struct mt7996_dev *dev)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dev->npu_txd_ptr); i++) {
++		if (!dev->npu_txd_ptr[i])
++			continue;
++		dmam_free_coherent(dev->mt76.dma_dev, dev->npu_txd_size[i],
++				   dev->npu_txd_ptr[i], dev->npu_txd_addr[i]);
++		dev->npu_txd_ptr[i] = NULL;
++	}
++}
+--- a/drivers/net/wireless/mediatek/mt76/mt7996/mt7996.h
++++ b/drivers/net/wireless/mediatek/mt76/mt7996/mt7996.h
+@@ -502,6 +502,8 @@
+ 	} wed_rro;
+ 
+ 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
++	void *npu_txd_ptr[2 * MT7996_NPU_TXD_SIZE];
++	size_t npu_txd_size[2 * MT7996_NPU_TXD_SIZE];
+ 
+ 	bool ibf;
+ 	u8 fw_debug_wm;
+@@ -752,6 +754,7 @@
+ 			     bool changed);
+ int mt7996_set_channel(struct mt76_phy *mphy);
+ int mt7996_mcu_set_chan_info(struct mt7996_phy *phy, u16 tag);
++int mt7996_mcu_set_punct(struct mt7996_phy *phy);
+ int mt7996_mcu_set_tx(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		      struct ieee80211_bss_conf *link_conf);
+ int mt7996_mcu_set_fixed_rate_ctrl(struct mt7996_dev *dev,
+@@ -960,6 +963,7 @@
+ int __mt7996_npu_hw_init(struct mt7996_dev *dev);
+ int mt7996_npu_hw_init(struct mt7996_dev *dev);
+ int mt7996_npu_hw_stop(struct mt7996_dev *dev);
++void mt7996_npu_hw_free(struct mt7996_dev *dev);
+ int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
+ #else
+ static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+@@ -977,6 +981,10 @@
+ 	return 0;
+ }
+ 
++static inline void mt7996_npu_hw_free(struct mt7996_dev *dev)
++{
++}
++
+ static inline int mt7996_npu_rx_queues_init(struct mt7996_dev *dev)
+ {
+ 	return 0;
