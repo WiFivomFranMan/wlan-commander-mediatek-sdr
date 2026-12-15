@@ -826,11 +826,10 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h new/drivers/net/w
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
 --- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-03 10:20:45.591406190 -0600
 +++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-03 10:20:45.592602911 -0600
-@@ -11,6 +11,9 @@
+@@ -11,6 +11,8 @@
  #include "regd.h"
  #include "../dma.h"
  
-+bool mt7925e_wc_is_sdr_mode(void);
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev);
 +
  static const struct pci_device_id mt7925_pci_device_table[] = {
@@ -895,20 +894,13 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  
  	return 0;
  
-@@ -726,7 +746,15 @@
+@@ -726,7 +745,9 @@
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
  
  	set_bit(MT76_REMOVED, &mdev->phy.state);
--	mt7925e_unregister_device(dev);
++	mt7925_rx14_attach_pci(dev, false);
+ 	mt7925e_unregister_device(dev);
 +	mt7925e_wc_sdr_cleanup(dev);
-+	if (mt7925e_wc_is_sdr_mode()) {
-+		mt792x_dma_cleanup(dev);
-+		mt792x_wfsys_reset(dev);
-+		tasklet_disable(&dev->mt76.irq_tasklet);
-+	} else {
-+		mt7925_rx14_attach_pci(dev, false);
-+		mt7925e_unregister_device(dev);
-+	}
  	devm_free_irq(&pdev->dev, pdev->irq, dev);
  	mt76_free_device(&dev->mt76);
  	pci_free_irq_vectors(pdev);
@@ -931,7 +923,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,1866 @@
+@@ -24,6 +31,1865 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -954,7 +946,6 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +
 +static u32 wc_iq_buf[4096];
-+bool mt7925e_wc_is_sdr_mode(void);
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev);
 +static struct dentry *wc_iq_dentry;
 +
@@ -2798,7 +2789,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +1912,92 @@
+@@ -45,9 +1911,86 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  
@@ -2833,12 +2824,6 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  
  	return err;
  }
-+
-+
-+bool mt7925e_wc_is_sdr_mode(void)
-+{
-+	return wc_nonce_trial == 3 && !wc_sdr_is_mt7927;
-+}
 +
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev)
 +{

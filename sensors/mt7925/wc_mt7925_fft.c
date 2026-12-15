@@ -1489,7 +1489,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mux-v2")) mux_v2 = 1;
         else if (!strcmp(argv[i], "--iq-scan")) iq_scan = 1;
         else if (!strcmp(argv[i], "--iq-demod")) { iq_scan = 1; iq_demod = 1; }
-        else if (!strcmp(argv[i], "--mimo")) mimo = 1;
+        else if (!strcmp(argv[i], "--mimo")) { mimo = 1; iq_scan = 1; }
         else if (!strcmp(argv[i], "--xspec")) { xspec = 1; iq_scan = 1; }
         else if (!strcmp(argv[i], "--iq-fmt") && i + 1 < argc) {
             const char *fmt_s = argv[++i];

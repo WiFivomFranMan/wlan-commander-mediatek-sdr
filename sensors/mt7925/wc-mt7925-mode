@@ -87,8 +87,10 @@ case "$cmd" in
       mode="${phy:+wifi7}"
       mode="${mode:-unloaded}"
     fi
-    printf "{\"wideband_160mhz_sdr\":%s,\"wideband_320mhz_sdr\":%s,\"continuous_iq\":%s,\"continuous_iq_max_msps\":%d,\"bands_ghz\":%s,\"supports_6ghz\":%s,\"chip\":\"%s\",\"mode\":\"%s\",\"phy\":\"%s\",\"iq_path\":\"%s\",\"fft_bin\":\"%s\"}\n" \
-      "$has_sdr" "$has_320" "$cont_iq" "$cont_iq_msps" "$bands_json" "$supports_6ghz" "$chip" "$mode" "$phy" "$IQ_PATH" "$FFT_BIN"
+    mimo_2x2="$cont_iq"
+    cross_spectrum="$cont_iq"
+    printf "{\"wideband_160mhz_sdr\":%s,\"wideband_320mhz_sdr\":%s,\"continuous_iq\":%s,\"continuous_iq_max_msps\":%d,\"mimo_2x2\":%s,\"cross_spectrum\":%s,\"bands_ghz\":%s,\"supports_6ghz\":%s,\"chip\":\"%s\",\"mode\":\"%s\",\"phy\":\"%s\",\"iq_path\":\"%s\",\"fft_bin\":\"%s\"}\n" \
+      "$has_sdr" "$has_320" "$cont_iq" "$cont_iq_msps" "$mimo_2x2" "$cross_spectrum" "$bands_json" "$supports_6ghz" "$chip" "$mode" "$phy" "$IQ_PATH" "$FFT_BIN"
     ;;
   sdr)
     require_idle_helpers
