@@ -6,6 +6,7 @@
  *   Type 3 Stats: 16B reserved | bytes_per_sec (u32)
  */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <fcntl.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -178,6 +179,43 @@ static uint16_t read_hw_rate_msps(void) {
     return (uint16_t)v;
 }
 
+static int detect_is_mt7927(void) {
+    DIR *d = opendir("/sys/bus/pci/devices");
+    if (d) {
+        struct dirent *de;
+        int found = -1;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char path[320], buf[32];
+            snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/vendor", de->d_name);
+            FILE *fv = fopen(path, "r");
+            if (!fv) continue;
+            int ok_v = (fgets(buf, sizeof(buf), fv) != NULL && strncmp(buf, "0x14c3", 6) == 0);
+            fclose(fv);
+            if (!ok_v) continue;
+
+            snprintf(path, sizeof(path), "/sys/bus/pci/devices/%s/device", de->d_name);
+            FILE *fd = fopen(path, "r");
+            if (!fd) continue;
+            if (fgets(buf, sizeof(buf), fd) != NULL) {
+                if (strncmp(buf, "0x7927", 6) == 0 ||
+                    strncmp(buf, "0x6639", 6) == 0 ||
+                    strncmp(buf, "0x0738", 6) == 0) {
+                    found = 1;
+                } else if (strncmp(buf, "0x7925", 6) == 0 ||
+                           strncmp(buf, "0x0717", 6) == 0) {
+                    found = 0;
+                }
+            }
+            fclose(fd);
+            if (found >= 0) break;
+        }
+        closedir(d);
+        if (found >= 0) return found;
+    }
+    return (read_hw_rate_msps() >= 320u) ? 1 : 0;
+}
+
 static int parse_hops(const char *spec, uint16_t *hops, int max_hops);
 static double now_s(void);
 static uint64_t wall_us(void);
@@ -236,6 +274,9 @@ struct iq_pipe {
     int mux;
     int mux_v2;
     int iq_demod;
+    int mimo;
+    int xspec;
+    uint8_t iq_fmt;
     float squelch_lin;
     double s0;
     size_t max_blks;
@@ -249,6 +290,194 @@ struct iq_pipe {
     int bursts_sent;
     int chunks_sent;
 };
+
+static float compute_squelch_lin(float squelch_db, uint16_t eff_rate) {
+    size_t rate_scale = (eff_rate >= 20u) ? (eff_rate / 20u) : 1u;
+    if (squelch_db <= 0.0f) return powf(10.0f, squelch_db / 10.0f);
+    float excess_20m = powf(10.0f, squelch_db / 10.0f) - 1.0f;
+    return 1.0f + excess_20m / (float)rate_scale;
+}
+
+static int16_t encode_sc8_bfp_chunk(const uint32_t *burst_start, size_t scnt, size_t word_stride,
+                                    float mean_i, float mean_q, float hop_cal, int8_t *out_sc8) {
+    float max_abs = 1.0f;
+    for (size_t k = 0; k < scnt; k++) {
+        uint32_t w = burst_start[k * word_stride];
+        int32_t qv = (int32_t)(w & 0x3fffu);
+        int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
+        if (qv >= 8192) qv -= 16384;
+        if (iv >= 8192) iv -= 16384;
+        float di = fabsf((float)iv - mean_i);
+        float dq = fabsf((float)qv - mean_q);
+        if (di > max_abs) max_abs = di;
+        if (dq > max_abs) max_abs = dq;
+    }
+    float gain_lin = (127.0f / max_abs) * 64.0f;
+    int32_t bfp_tenths = (int32_t)floorf(20.0f * log10f(gain_lin) * 10.0f);
+    if (bfp_tenths < 0) bfp_tenths = 0;
+    if (bfp_tenths > 720) bfp_tenths = 720;
+    float scale = powf(10.0f, (float)bfp_tenths / 200.0f) / 64.0f;
+
+    for (size_t k = 0; k < scnt; k++) {
+        uint32_t w = burst_start[k * word_stride];
+        int32_t qv = (int32_t)(w & 0x3fffu);
+        int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
+        if (qv >= 8192) qv -= 16384;
+        if (iv >= 8192) iv -= 16384;
+        int32_t si = (int32_t)lrintf(((float)iv - mean_i) * scale);
+        int32_t sq = (int32_t)lrintf(((float)qv - mean_q) * scale);
+        if (si > 127) si = 127; else if (si < -127) si = -127;
+        if (sq > 127) sq = 127; else if (sq < -127) sq = -127;
+        out_sc8[2u * k]      = (int8_t)si;
+        out_sc8[2u * k + 1u] = (int8_t)sq;
+    }
+    return to_tenths(hop_cal - (float)bfp_tenths * 0.1f);
+}
+
+static void compute_fft_dwell(const uint32_t *burst, size_t n_samp, int want_mimo, int xspec,
+                              float mean_i0, float mean_q0, float mean_i1, float mean_q1,
+                              float hop_cal, float *re0, float *im0,
+                              float *hop_max_db, float *cur_avg_db,
+                              int *out_fft_count, int *out_xspec_fallback) {
+    size_t stride = want_mimo ? 2u : 1u;
+    size_t n_fft_wins = n_samp / NFFT;
+    size_t fft_stride = (n_fft_wins > 128u) ? (n_fft_wins / 128u) : 1u;
+    int fft_count = 0;
+    int fallback = 0;
+    const float inv_n2 = 1.0f / ((float)NFFT * (float)NFFT);
+
+    for (int j = 0; j < NFFT; j++) {
+        hop_max_db[j] = -999.0f;
+        cur_avg_db[j] = -120.0f;
+    }
+
+    if (!xspec || !want_mimo) {
+        float cur_db[NFFT], hop_sum_db[NFFT];
+        memset(hop_sum_db, 0, sizeof(hop_sum_db));
+        for (size_t w_idx = 0; w_idx < n_fft_wins; w_idx += fft_stride) {
+            const uint32_t *wp = burst + w_idx * NFFT * stride;
+            for (int k = 0; k < NFFT; k++) {
+                uint32_t w = wp[(size_t)k * stride];
+                int32_t qv = (int32_t)(w & 0x3fffu);
+                int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
+                if (qv >= 8192) qv -= 16384;
+                if (iv >= 8192) iv -= 16384;
+                re0[k] = ((float)iv - mean_i0) * hann[k];
+                im0[k] = ((float)qv - mean_q0) * hann[k];
+            }
+            fft1024(re0, im0);
+            for (int j = 0; j < NFFT; j++) {
+                int sj = (j + NFFT / 2) & (NFFT - 1);
+                float mag = sqrtf(re0[sj] * re0[sj] + im0[sj] * im0[sj]) / (float)NFFT;
+                cur_db[j] = 20.0f * log10f(mag > 1e-6f ? mag : 1e-6f) + hop_cal;
+            }
+            apply_dc_notch(cur_db);
+            for (int j = 0; j < NFFT; j++) {
+                if (cur_db[j] > hop_max_db[j]) hop_max_db[j] = cur_db[j];
+                hop_sum_db[j] += cur_db[j];
+            }
+            fft_count++;
+        }
+        if (fft_count > 0) {
+            for (int j = 0; j < NFFT; j++) cur_avg_db[j] = hop_sum_db[j] / (float)fft_count;
+        }
+    } else {
+        float re1[NFFT], im1[NFFT];
+        float x_r[NFFT], x_i[NFFT], p0_sum[NFFT], p1_sum[NFFT];
+        float max0_db[NFFT], max1_db[NFFT], cur_db[NFFT];
+        memset(x_r, 0, sizeof(x_r));
+        memset(x_i, 0, sizeof(x_i));
+        memset(p0_sum, 0, sizeof(p0_sum));
+        memset(p1_sum, 0, sizeof(p1_sum));
+        for (int j = 0; j < NFFT; j++) {
+            max0_db[j] = -999.0f;
+            max1_db[j] = -999.0f;
+        }
+
+        for (size_t w_idx = 0; w_idx < n_fft_wins; w_idx += fft_stride) {
+            const uint32_t *wp = burst + w_idx * NFFT * 2u;
+            for (int k = 0; k < NFFT; k++) {
+                uint32_t w0 = wp[k * 2];
+                int32_t qv0 = (int32_t)(w0 & 0x3fffu);
+                int32_t iv0 = (int32_t)((w0 >> 16) & 0x3fffu);
+                if (qv0 >= 8192) qv0 -= 16384;
+                if (iv0 >= 8192) iv0 -= 16384;
+                re0[k] = ((float)iv0 - mean_i0) * hann[k];
+                im0[k] = ((float)qv0 - mean_q0) * hann[k];
+
+                uint32_t w1 = wp[k * 2 + 1];
+                int32_t qv1 = (int32_t)(w1 & 0x3fffu);
+                int32_t iv1 = (int32_t)((w1 >> 16) & 0x3fffu);
+                if (qv1 >= 8192) qv1 -= 16384;
+                if (iv1 >= 8192) iv1 -= 16384;
+                re1[k] = ((float)iv1 - mean_i1) * hann[k];
+                im1[k] = ((float)qv1 - mean_q1) * hann[k];
+            }
+            fft1024(re0, im0);
+            fft1024(re1, im1);
+
+            for (int j = 0; j < NFFT; j++) {
+                int sj = (j + NFFT / 2) & (NFFT - 1);
+                float r0 = re0[sj], i0 = im0[sj];
+                float r1 = re1[sj], i1 = im1[sj];
+                float p0 = r0 * r0 + i0 * i0;
+                float p1 = r1 * r1 + i1 * i1;
+                p0_sum[j] += p0;
+                p1_sum[j] += p1;
+                x_r[j] += r0 * r1 + i0 * i1;
+                x_i[j] += i0 * r1 - r0 * i1;
+
+                float p_inst = 0.5f * (p0 + p1) * inv_n2;
+                cur_db[j] = 10.0f * log10f(p_inst > 1e-12f ? p_inst : 1e-12f) + hop_cal;
+                float d0 = 10.0f * log10f(p0 * inv_n2 > 1e-12f ? p0 * inv_n2 : 1e-12f) + hop_cal;
+                float d1 = 10.0f * log10f(p1 * inv_n2 > 1e-12f ? p1 * inv_n2 : 1e-12f) + hop_cal;
+                if (d0 > max0_db[j]) max0_db[j] = d0;
+                if (d1 > max1_db[j]) max1_db[j] = d1;
+            }
+            apply_dc_notch(cur_db);
+            for (int j = 0; j < NFFT; j++) {
+                if (cur_db[j] > hop_max_db[j]) hop_max_db[j] = cur_db[j];
+            }
+            fft_count++;
+        }
+
+        if (fft_count > 0) {
+            double tot_p0 = 0.0, tot_p1 = 0.0;
+            int mid = NFFT / 2;
+            for (int j = 0; j < NFFT; j++) {
+                if (j >= mid - 3 && j <= mid + 3) continue;
+                tot_p0 += (double)p0_sum[j];
+                tot_p1 += (double)p1_sum[j];
+            }
+            float imb_db = 10.0f * log10f(((float)tot_p0 + 1e-12f) / ((float)tot_p1 + 1e-12f));
+            if (fabsf(imb_db) > 15.0f) {
+                /* Automatic >15 dB antenna-imbalance fallback to stronger chain */
+                fallback = 1;
+                int use_p0 = (tot_p0 >= tot_p1);
+                const float *ps = use_p0 ? p0_sum : p1_sum;
+                const float *ms = use_p0 ? max0_db : max1_db;
+                for (int j = 0; j < NFFT; j++) {
+                    float p_avg = (ps[j] / (float)fft_count) * inv_n2;
+                    cur_avg_db[j] = 10.0f * log10f(p_avg > 1e-12f ? p_avg : 1e-12f) + hop_cal;
+                    hop_max_db[j] = ms[j];
+                }
+                apply_dc_notch(cur_avg_db);
+                apply_dc_notch(hop_max_db);
+            } else {
+                for (int j = 0; j < NFFT; j++) {
+                    float xr = x_r[j] / (float)fft_count;
+                    float xi = x_i[j] / (float)fft_count;
+                    float xmag = hypotf(xr, xi) * inv_n2;
+                    cur_avg_db[j] = 10.0f * log10f(xmag > 1e-12f ? xmag : 1e-12f) + hop_cal;
+                }
+                apply_dc_notch(cur_avg_db);
+            }
+        }
+    }
+
+    if (out_fft_count) *out_fft_count = fft_count;
+    if (out_xspec_fallback) *out_xspec_fallback = fallback;
+}
 
 struct demod_emit_ctx {
     struct iq_pipe *pipe;
@@ -280,7 +509,7 @@ static int emit_mt7925_mux_v2_hello(int fd, uint16_t usable_span_mhz, int is_320
                                     const char *session_token, uint64_t *bytes_sent) {
     static const uint16_t kRates160[] = { 20u, 40u, 80u, 160u };
     static const uint16_t kRates320[] = { 20u, 40u, 80u, 160u, 320u };
-    static const uint8_t kIqFmts[] = { WC_MUX_IQ_FMT_DENSE_RAW14 };
+    static const uint8_t kIqFmts[] = { WC_MUX_IQ_FMT_DENSE_RAW14, WC_MUX_IQ_FMT_SC8 };
     static const char *const kBands[] = { "2.4", "5", "6" };
 
     wc_mux_hello_t h;
@@ -374,13 +603,23 @@ static void configure_reader_rt(void) {
 static void *iq_scan_worker(void *arg) {
     struct iq_pipe *p = (struct iq_pipe *)arg;
     pin_worker_cpus();
-    const size_t blk_sz = 64;
+    const size_t rate_scale = (p->eff_rate >= 20u) ? (p->eff_rate / 20u) : 1u;
+    const size_t blk_sz = 64u * rate_scale; /* constant 3.2 us block across 20..160 Msps */
+    const size_t word_stride = p->mimo ? 2u : 1u;
     float *blk_pwr = (float *)malloc(p->max_blks * sizeof(float));
     float (*avg_db)[NFFT] = (float (*)[NFFT])calloc(MAX_HOPS, sizeof(*avg_db));
+    int8_t *sc8_buf = (p->iq_fmt == WC_MUX_IQ_FMT_SC8)
+        ? (int8_t *)malloc((size_t)MAX_IQ_CHUNK_SAMPLES * 2u) : NULL;
+    uint32_t *raw14_buf = (p->iq_fmt == WC_MUX_IQ_FMT_DENSE_RAW14 && word_stride > 1u)
+        ? (uint32_t *)malloc((size_t)MAX_IQ_CHUNK_SAMPLES * sizeof(uint32_t)) : NULL;
     int has_avg[MAX_HOPS] = {0};
-    if (!blk_pwr || !avg_db) {
+    if (!blk_pwr || !avg_db ||
+        (p->iq_fmt == WC_MUX_IQ_FMT_SC8 && !sc8_buf) ||
+        (p->iq_fmt == WC_MUX_IQ_FMT_DENSE_RAW14 && word_stride > 1u && !raw14_buf)) {
         free(blk_pwr);
         free(avg_db);
+        free(sc8_buf);
+        free(raw14_buf);
         pthread_mutex_lock(&p->mu);
         p->write_err = 1;
         pthread_cond_signal(&p->cv_free);
@@ -388,17 +627,16 @@ static void *iq_scan_worker(void *arg) {
         return NULL;
     }
 
-    float re[NFFT], im[NFFT], cur_db[NFFT], hop_max_db[NFFT], hop_sum_db[NFFT];
+    float re[NFFT], im[NFFT], hop_max_db[NFFT], cur_avg_db[NFFT];
     uint8_t fft_pkt[7 + 14 + NFFT * 4];
     uint8_t iq_hdr[7 + 24];
     uint32_t iq_seq = 0;
     double last_stats = p->s0;
     wc_ofdm_ctx_t *demod = p->iq_demod ? wc_ofdm_create(p->eff_rate) : NULL;
 
-    const size_t rate_scale = (p->eff_rate >= 20u) ? (p->eff_rate / 20u) : 1u;
-    const size_t pad_blks = 10u * rate_scale;   /* 32 us pre/post padding */
-    const size_t merge_gap = 16u * rate_scale;  /* 51.2 us merge gap */
-    const size_t min_blks = 7u * rate_scale;    /* >= 22.4 us minimum burst */
+    const size_t pad_blks = 10u;   /* 32 us pre/post padding */
+    const size_t merge_gap = 16u;  /* 51.2 us merge gap */
+    const size_t min_blks = 7u;    /* >= 22.4 us minimum burst */
 
     for (;;) {
         pthread_mutex_lock(&p->mu);
@@ -421,56 +659,44 @@ static void *iq_scan_worker(void *arg) {
         const float hop_cal = sl->hop_cal;
         int write_err = 0;
 
-        /* 1. Compute dwell DC mean (subsampled by 16 for speed) */
-        double sum_i = 0.0, sum_q = 0.0;
+        /* 1. Compute per-chain dwell DC mean (subsampled by 16 for speed) */
+        double sum_i0 = 0.0, sum_q0 = 0.0, sum_i1 = 0.0, sum_q1 = 0.0;
         size_t dc_cnt = 0;
         for (size_t k = 0; k < n_samp; k += 16) {
-            uint32_t w = burst[k];
-            int32_t qv = (int32_t)(w & 0x3fffu);
-            int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
-            if (qv >= 8192) qv -= 16384;
-            if (iv >= 8192) iv -= 16384;
-            sum_i += iv; sum_q += qv; dc_cnt++;
+            uint32_t w0 = burst[k * word_stride];
+            int32_t qv0 = (int32_t)(w0 & 0x3fffu);
+            int32_t iv0 = (int32_t)((w0 >> 16) & 0x3fffu);
+            if (qv0 >= 8192) qv0 -= 16384;
+            if (iv0 >= 8192) iv0 -= 16384;
+            sum_i0 += iv0; sum_q0 += qv0;
+            if (p->mimo) {
+                uint32_t w1 = burst[k * 2u + 1u];
+                int32_t qv1 = (int32_t)(w1 & 0x3fffu);
+                int32_t iv1 = (int32_t)((w1 >> 16) & 0x3fffu);
+                if (qv1 >= 8192) qv1 -= 16384;
+                if (iv1 >= 8192) iv1 -= 16384;
+                sum_i1 += iv1; sum_q1 += qv1;
+            }
+            dc_cnt++;
         }
-        float mean_i = (float)(sum_i / (double)(dc_cnt ? dc_cnt : 1));
-        float mean_q = (float)(sum_q / (double)(dc_cnt ? dc_cnt : 1));
+        float mean_i0 = (float)(sum_i0 / (double)(dc_cnt ? dc_cnt : 1));
+        float mean_q0 = (float)(sum_q0 / (double)(dc_cnt ? dc_cnt : 1));
+        float mean_i1 = (float)(sum_i1 / (double)(dc_cnt ? dc_cnt : 1));
+        float mean_q1 = (float)(sum_q1 / (double)(dc_cnt ? dc_cnt : 1));
 
-        /* 2. Compute strided 1024-pt Hann FFT max-hold + average across dwell (true I + jQ) */
-        for (int j = 0; j < NFFT; j++) { hop_max_db[j] = -999.0f; hop_sum_db[j] = 0.0f; }
-        size_t n_fft_wins = n_samp / NFFT;
-        size_t fft_stride = n_fft_wins > 128 ? (n_fft_wins / 128) : 1;
-        int fft_count = 0;
-        for (size_t w_idx = 0; w_idx < n_fft_wins; w_idx += fft_stride) {
-            const uint32_t *wp = burst + w_idx * NFFT;
-            for (int k = 0; k < NFFT; k++) {
-                uint32_t w = wp[k];
-                int32_t qv = (int32_t)(w & 0x3fffu);
-                int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
-                if (qv >= 8192) qv -= 16384;
-                if (iv >= 8192) iv -= 16384;
-                re[k] = ((float)iv - mean_i) * hann[k];
-                im[k] = ((float)qv - mean_q) * hann[k];
-            }
-            fft1024(re, im);
-            for (int j = 0; j < NFFT; j++) {
-                int sj = (j + NFFT / 2) & (NFFT - 1);
-                float mag = sqrtf(re[sj] * re[sj] + im[sj] * im[sj]) / NFFT;
-                cur_db[j] = 20.0f * log10f(mag > 1e-6f ? mag : 1e-6f) + hop_cal;
-            }
-            apply_dc_notch(cur_db);
-            for (int j = 0; j < NFFT; j++) {
-                if (cur_db[j] > hop_max_db[j]) hop_max_db[j] = cur_db[j];
-                hop_sum_db[j] += cur_db[j];
-            }
-            fft_count++;
-        }
+        /* 2. Compute strided 1024-pt Hann FFT max-hold + average (1-chain or --xspec Welch) */
+        int fft_count = 0, xspec_fb = 0;
+        compute_fft_dwell(burst, n_samp, p->mimo, p->xspec,
+                          mean_i0, mean_q0, mean_i1, mean_q1,
+                          hop_cal, re, im, hop_max_db, cur_avg_db,
+                          &fft_count, &xspec_fb);
         if (fft_count > 0) {
             if (!has_avg[hop_idx]) {
-                for (int j = 0; j < NFFT; j++) avg_db[hop_idx][j] = hop_sum_db[j] / (float)fft_count;
+                for (int j = 0; j < NFFT; j++) avg_db[hop_idx][j] = cur_avg_db[j];
                 has_avg[hop_idx] = 1;
             } else {
                 for (int j = 0; j < NFFT; j++)
-                    avg_db[hop_idx][j] = 0.85f * avg_db[hop_idx][j] + 0.15f * (hop_sum_db[j] / (float)fft_count);
+                    avg_db[hop_idx][j] = 0.85f * avg_db[hop_idx][j] + 0.15f * cur_avg_db[j];
             }
         }
 
@@ -504,38 +730,52 @@ static void *iq_scan_worker(void *arg) {
             }
         }
 
-        /* 3. Energy squelch over 64-sample blocks -> emit chunked TYPE_IQ (4) bursts */
+        /* 3. Constant-time (64 * rate_scale) energy squelch with p10 noise floor */
         if (!write_err) {
             size_t n_blks = n_samp / blk_sz;
             if (n_blks > p->max_blks) n_blks = p->max_blks;
             uint32_t hist[256] = {0};
+            const float inv_samps_blk = 1.0f / (float)((blk_sz / 4u) ? (blk_sz / 4u) : 1u);
             for (size_t b = 0; b < n_blks; b++) {
-                const uint32_t *bp = burst + b * blk_sz;
+                const uint32_t *bp = burst + b * blk_sz * word_stride;
                 float pwr = 0.0f;
-                for (size_t k = 0; k < blk_sz; k += 4) {
-                    uint32_t w = bp[k];
-                    int32_t qv = (int32_t)(w & 0x3fffu);
-                    int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
-                    if (qv >= 8192) qv -= 16384;
-                    if (iv >= 8192) iv -= 16384;
-                    float di = (float)iv - mean_i, dq = (float)qv - mean_q;
-                    pwr += di * di + dq * dq;
+                for (size_t k = 0; k < blk_sz; k += 4u) {
+                    uint32_t w0 = bp[k * word_stride];
+                    int32_t qv0 = (int32_t)(w0 & 0x3fffu);
+                    int32_t iv0 = (int32_t)((w0 >> 16) & 0x3fffu);
+                    if (qv0 >= 8192) qv0 -= 16384;
+                    if (iv0 >= 8192) iv0 -= 16384;
+                    float di0 = (float)iv0 - mean_i0, dq0 = (float)qv0 - mean_q0;
+                    float p0 = di0 * di0 + dq0 * dq0;
+                    if (p->mimo) {
+                        uint32_t w1 = bp[k * 2u + 1u];
+                        int32_t qv1 = (int32_t)(w1 & 0x3fffu);
+                        int32_t iv1 = (int32_t)((w1 >> 16) & 0x3fffu);
+                        if (qv1 >= 8192) qv1 -= 16384;
+                        if (iv1 >= 8192) iv1 -= 16384;
+                        float di1 = (float)iv1 - mean_i1, dq1 = (float)qv1 - mean_q1;
+                        pwr += 0.5f * (p0 + di1 * di1 + dq1 * dq1);
+                    } else {
+                        pwr += p0;
+                    }
                 }
-                pwr /= (float)(blk_sz / 4);
+                pwr *= inv_samps_blk;
                 blk_pwr[b] = pwr;
                 int bin = (int)(10.0f * log10f(pwr > 1.0f ? pwr : 1.0f) * 2.5f);
                 if (bin < 0) bin = 0;
                 if (bin > 255) bin = 255;
                 hist[bin]++;
             }
-            /* 25th-percentile noise floor */
-            uint32_t target = (uint32_t)(n_blks / 4u), acc = 0;
-            int p25_bin = 0;
+            /* 10th-percentile (p10) noise floor */
+            uint32_t target = (uint32_t)((n_blks + 9u) / 10u);
+            if (target == 0u && n_blks > 0u) target = 1u;
+            uint32_t acc = 0;
+            int p10_bin = 0;
             for (int b = 0; b < 256; b++) {
                 acc += hist[b];
-                if (acc >= target) { p25_bin = b; break; }
+                if (acc >= target) { p10_bin = b; break; }
             }
-            float noise_pwr = powf(10.0f, ((float)p25_bin / 2.5f) / 10.0f);
+            float noise_pwr = powf(10.0f, ((float)p10_bin / 2.5f) / 10.0f);
             float thresh_pwr = noise_pwr * p->squelch_lin;
 
             size_t b = 0;
@@ -557,10 +797,18 @@ static void *iq_scan_worker(void *arg) {
                     dctx.pipe = p;
                     dctx.write_err = &write_err;
                     uint64_t bts = cap_ts_us + (uint64_t)(s0 / p->eff_rate);
-                    wc_ofdm_process_dense14(demod, burst + s0, s1 - s0, mean_i, mean_q, 0,
-                                            bts, cur_mhz, hop_cal, on_demod_frame, &dctx);
+                    if (p->mimo) {
+                        const uint32_t *base = burst + s0 * 2u;
+                        wc_ofdm_process_dense14_2rx(demod, base, base + 1, s1 - s0, 2u,
+                                                    mean_i0, mean_q0, mean_i1, mean_q1, 0,
+                                                    bts, cur_mhz, hop_cal, on_demod_frame, &dctx);
+                        p->raw_iq_bytes_saved += (uint64_t)(s1 - s0) * 8u;
+                    } else {
+                        wc_ofdm_process_dense14(demod, burst + s0, s1 - s0, mean_i0, mean_q0, 0,
+                                                bts, cur_mhz, hop_cal, on_demod_frame, &dctx);
+                        p->raw_iq_bytes_saved += (uint64_t)(s1 - s0) * 4u;
+                    }
                     p->total_iq_samples += (s1 - s0);
-                    p->raw_iq_bytes_saved += (uint64_t)(s1 - s0) * 4u;
                     p->bursts_sent++;
                     continue;
                 }
@@ -571,23 +819,41 @@ static void *iq_scan_worker(void *arg) {
                     uint32_t scnt = (uint32_t)(rem > MAX_IQ_CHUNK_SAMPLES ? MAX_IQ_CHUNK_SAMPLES : rem);
                     if (scnt > p->max_chunk_samples) p->max_chunk_samples = scnt;
                     if (p->mux && p->mux_v2) {
-            if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, sl->hop_seq, sl->hop_ts_us,
-                                            cap_ts_us, cur_mhz, p->eff_rate, NFFT,
-                                            &p->bytes_sent) < 0) {
-                write_err = 1;
-                g_stop = 1;
-            }
-        }
-        if (p->mux && !write_err) {
-                        uint32_t plen = 24u + scnt * 4u;
+                        if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, sl->hop_seq, sl->hop_ts_us,
+                                                        cap_ts_us, cur_mhz, p->eff_rate, NFFT,
+                                                        &p->bytes_sent) < 0) {
+                            write_err = 1;
+                            g_stop = 1;
+                        }
+                    }
+                    if (p->mux && !write_err) {
                         uint64_t bts = cap_ts_us + (uint64_t)(burst_off / p->eff_rate);
                         uint16_t rate_msps = p->eff_rate;
                         uint32_t seq = iq_seq++;
-                        uint8_t fmt = 3; /* DenseRaw14 */
+                        uint8_t fmt = p->iq_fmt;
                         uint8_t flags = first_chunk
                             ? (uint8_t)(IQ_FLAG_HOP_START | IQ_FLAG_SQUELCHED_BURST)
                             : (uint8_t)IQ_FLAG_SQUELCHED_BURST;
+                        size_t sample_bytes = (fmt == WC_MUX_IQ_FMT_SC8)
+                            ? ((size_t)scnt * 2u) : ((size_t)scnt * 4u);
+                        uint32_t plen = (uint32_t)(24u + sample_bytes);
                         int16_t cal_t = to_tenths(hop_cal);
+                        const void *payload_ptr = NULL;
+
+                        if (fmt == WC_MUX_IQ_FMT_SC8) {
+                            cal_t = encode_sc8_bfp_chunk(burst + burst_off * word_stride,
+                                                         scnt, word_stride,
+                                                         mean_i0, mean_q0, hop_cal, sc8_buf);
+                            payload_ptr = sc8_buf;
+                        } else if (word_stride > 1u) {
+                            for (uint32_t k = 0; k < scnt; k++) {
+                                raw14_buf[k] = burst[(burst_off + k) * word_stride];
+                            }
+                            payload_ptr = raw14_buf;
+                        } else {
+                            payload_ptr = burst + burst_off;
+                        }
+
                         iq_hdr[0] = 0x57; iq_hdr[1] = 0x43; iq_hdr[2] = 4;
                         memcpy(iq_hdr + 3, &plen, 4);
                         memcpy(iq_hdr + 7, &bts, 8);
@@ -599,12 +865,12 @@ static void *iq_scan_worker(void *arg) {
                         memcpy(iq_hdr + 25, &cal_t, 2);
                         memcpy(iq_hdr + 27, &scnt, 4);
                         if (write_all(STDOUT_FILENO, iq_hdr, sizeof(iq_hdr)) < 0 ||
-                            write_all(STDOUT_FILENO, burst + burst_off, (size_t)scnt * 4u) < 0) {
+                            write_all(STDOUT_FILENO, payload_ptr, sample_bytes) < 0) {
                             write_err = 1;
                             g_stop = 1;
                             break;
                         }
-                        p->bytes_sent += sizeof(iq_hdr) + (size_t)scnt * 4u;
+                        p->bytes_sent += sizeof(iq_hdr) + sample_bytes;
                     }
                     first_chunk = 0;
                     burst_off += scnt;
@@ -645,11 +911,14 @@ static void *iq_scan_worker(void *arg) {
     if (demod) wc_ofdm_destroy(demod);
     free(blk_pwr);
     free(avg_db);
+    free(sc8_buf);
+    free(raw14_buf);
     return NULL;
 }
 
 static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double dur,
                        uint16_t iq_rate_msps, int mux, int mux_v2, int iq_demod, int raw_db,
+                       int mimo, int xspec, uint8_t iq_fmt,
                        float cal_offset, float squelch_db, const char *iface,
                        const char *session_token) {
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq_burst", O_RDONLY);
@@ -663,34 +932,60 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
         else if (iface_exists("mon1")) iface = "mon1";
     }
 
+    int is_mt7927 = detect_is_mt7927();
+    int want_mimo = (mimo || xspec) ? 1 : 0;
+    if (is_mt7927 && want_mimo) {
+        fprintf(stderr, "warn: MT7927 iq_burst is 1-chain only; falling back from --mimo/--xspec to 1-chain\n");
+        mimo = 0;
+        xspec = 0;
+        want_mimo = 0;
+    }
+    if (!is_mt7927 && want_mimo && iq_rate_msps > 40u) {
+        fprintf(stderr, "warn: MT7925 2-chain --mimo/--xspec supports <=40 Msps; clamping %u -> 40 Msps\n",
+                iq_rate_msps);
+        iq_rate_msps = 40u;
+    }
+    size_t bytes_per_sample = want_mimo ? 8u : 4u;
+
     uint32_t w_bw = (iq_rate_msps >= 160u) ? 3u : (iq_rate_msps >= 80u) ? 2u : (iq_rate_msps >= 40u) ? 1u : 0u;
     uint16_t eff_rate = (w_bw == 3u) ? 160u : (w_bw == 2u) ? 80u : (w_bw == 1u) ? 40u : 20u;
-    uint32_t bytes_per_chunk = (w_bw == 3u) ? 8192u : 4096u;
-    uint32_t samps_per_chunk = bytes_per_chunk / 4u;
-    double chunk_ms = (double)samps_per_chunk / ((double)eff_rate * 1000.0); /* 0.0512 / 0.0256 / 0.0128 / 0.0128 ms */
+    uint32_t samps_per_chunk = (is_mt7927 && w_bw == 3u) ? 2048u : 1024u;
+    double chunk_ms = (double)samps_per_chunk / ((double)eff_rate * 1000.0);
     uint32_t total_chunks = (uint32_t)ceil((double)dwell_ms / chunk_ms);
-    if (total_chunks < 64u) total_chunks = 64u;
     int sub_reads = 1;
     uint32_t chunks = total_chunks;
-    uint32_t max_sub_chunks = (eff_rate >= 160u) ? 2046u : 4096u;
-    if (eff_rate >= 80u && total_chunks > max_sub_chunks) {
-        /* At 160 Msps, cap each sub-burst at 2046 chunks (26.19 ms) so it fits
-         * completely in the 2048-slot WFDMA0 RX0 ring with zero in-loop memcpy
-         * contention; at 80 Msps cap at 4096 chunks (52.43 ms). */
-        sub_reads = (int)((total_chunks + max_sub_chunks - 1u) / max_sub_chunks);
-        if (eff_rate == 80u && total_chunks <= 8256u) sub_reads = 2;
-        chunks = (total_chunks + (uint32_t)sub_reads - 1u) / (uint32_t)sub_reads;
-        if (chunks > max_sub_chunks) chunks = max_sub_chunks;
-    } else if (chunks > max_sub_chunks) {
-        chunks = max_sub_chunks;
+    uint32_t max_sub_chunks = is_mt7927
+        ? ((eff_rate >= 160u) ? 2046u : 4096u)
+        : ((w_bw == 3u) ? 60u : 4096u);
+
+    if (!is_mt7927 && w_bw == 3u) {
+        /* MT7925 160 Msps uses one-shot 256 KiB PSE capture: cap n_frames <= 60 */
+        chunks = (total_chunks > 60u) ? 60u : total_chunks;
+        if (chunks < 2u) chunks = 2u;
+        sub_reads = 1;
+    } else {
+        if (total_chunks < 64u) total_chunks = 64u;
+        chunks = total_chunks;
+        if (eff_rate >= 80u && total_chunks > max_sub_chunks) {
+            sub_reads = (int)((total_chunks + max_sub_chunks - 1u) / max_sub_chunks);
+            if (eff_rate == 80u && total_chunks <= 8256u) sub_reads = 2;
+            chunks = (total_chunks + (uint32_t)sub_reads - 1u) / (uint32_t)sub_reads;
+            if (chunks > max_sub_chunks) chunks = max_sub_chunks;
+        } else if (chunks > max_sub_chunks) {
+            chunks = max_sub_chunks;
+        }
     }
     chunks = (chunks + 1u) & ~1u;
+    if (!is_mt7927 && w_bw == 3u && chunks > 60u) chunks = 60u;
     if (chunks > 4096u) chunks = 4096u;
+    set_burst_param("wc_burst_mimo", want_mimo ? 1u : 0u);
     set_burst_param("wc_burst_bw", w_bw);
     set_burst_param("wc_burst_chunks", chunks);
 
-    size_t max_bytes = (size_t)chunks * bytes_per_chunk;
-    const size_t blk_sz = 64;
+    size_t alloc_chunk_bytes = (want_mimo || (is_mt7927 && w_bw == 3u)) ? 8192u : 4096u;
+    size_t max_bytes = (size_t)chunks * alloc_chunk_bytes;
+    size_t rate_scale = (eff_rate >= 20u) ? (eff_rate / 20u) : 1u;
+    const size_t blk_sz = 64u * rate_scale;
 
     configure_reader_rt();
     fft_init();
@@ -703,6 +998,7 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
         perror("malloc ping-pong burst buffers");
         free(pipe.slots[0].burst);
         free(pipe.slots[1].burst);
+        set_burst_param("wc_burst_mimo", 0u);
         close(fd);
         if (freq_fd >= 0) close(freq_fd);
         return 1;
@@ -715,17 +1011,21 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
     pipe.mux = mux;
     pipe.mux_v2 = mux_v2;
     pipe.iq_demod = iq_demod;
-    pipe.squelch_lin = powf(10.0f, squelch_db / 10.0f);
-    pipe.max_blks = (max_bytes / 4u) / blk_sz;
+    pipe.mimo = want_mimo;
+    pipe.xspec = xspec;
+    pipe.iq_fmt = iq_fmt;
+    pipe.squelch_lin = compute_squelch_lin(squelch_db, eff_rate);
+    pipe.max_blks = (max_bytes / bytes_per_sample) / blk_sz;
 
     if (mux && mux_v2) {
-        if (emit_mt7925_mux_v2_hello(STDOUT_FILENO, eff_rate, eff_rate >= 320u,
+        if (emit_mt7925_mux_v2_hello(STDOUT_FILENO, eff_rate, is_mt7927 || eff_rate >= 320u,
                                      session_token, &pipe.bytes_sent) < 0) {
             pthread_cond_destroy(&pipe.cv_free);
             pthread_cond_destroy(&pipe.cv_full);
             pthread_mutex_destroy(&pipe.mu);
             free(pipe.slots[0].burst);
             free(pipe.slots[1].burst);
+            set_burst_param("wc_burst_mimo", 0u);
             if (freq_fd >= 0) close(freq_fd);
             close(fd);
             return 1;
@@ -745,6 +1045,7 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
         pthread_mutex_destroy(&pipe.mu);
         free(pipe.slots[0].burst);
         free(pipe.slots[1].burst);
+        set_burst_param("wc_burst_mimo", 0u);
         if (freq_fd >= 0) close(freq_fd);
         close(fd);
         return 1;
@@ -780,7 +1081,7 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
             struct iq_slot *sl = &pipe.slots[pipe.prod_idx];
             uint64_t cap_ts_us = wall_us();
             ssize_t nbytes = read_full_burst(fd, sl->burst, max_bytes);
-            if (nbytes < (ssize_t)(NFFT * 4)) {
+            if (nbytes < (ssize_t)(NFFT * bytes_per_sample)) {
                 if (!g_stop) {
                     fprintf(stderr, "iq-scan: short iq_burst read %zd\n", nbytes);
                     failed = 1;
@@ -789,7 +1090,7 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
                 break;
             }
 
-            sl->n_samp = (size_t)nbytes / 4u;
+            sl->n_samp = (size_t)nbytes / bytes_per_sample;
             sl->hop_seq = ++hop_seq;
             sl->hop_ts_us = hop_ts_us;
             sl->cap_ts_us = cap_ts_us;
@@ -820,23 +1121,27 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
     double dt = now_s() - s0;
     read_cpu(&i1, &t1);
     double cpu_pct = 100.0 * (1.0 - (double)(i1 - i0) / (double)(t1 - t0 ? t1 - t0 : 1));
+    const char *chip_tag = is_mt7927 ? "MT7927" : "MT7925";
     if (iq_demod) {
         fprintf(stderr,
-                "MT7927 iq-demod (%u Msps): %d hops (%d sweeps, dwell=%dms) in %.2fs | bursts=%d frames=%llu raw_iq_saved=%.1f MB | mux=%.1f KB/s (%llu B) | CPU=%.1f%%\n",
-                eff_rate, hops_done, sweeps, dwell_ms, dt, pipe.bursts_sent,
+                "%s iq-demod%s (%u Msps): %d hops (%d sweeps, dwell=%dms) in %.2fs | bursts=%d frames=%llu raw_iq_saved=%.1f MB | mux=%.1f KB/s (%llu B) | CPU=%.1f%%\n",
+                chip_tag, want_mimo ? "-mimo" : "", eff_rate, hops_done, sweeps, dwell_ms, dt, pipe.bursts_sent,
                 (unsigned long long)pipe.frames_decoded,
                 (double)pipe.raw_iq_bytes_saved / (1024.0 * 1024.0),
                 (pipe.bytes_sent / 1024.0) / (dt > 0.001 ? dt : 0.001),
                 (unsigned long long)pipe.bytes_sent, cpu_pct);
     } else {
         fprintf(stderr,
-                "MT7927 iq-scan (%u Msps): %d hops (%d sweeps, dwell=%dms) in %.2fs | bursts=%d chunks=%d max_chunk=%u samples=%llu | mux=%.1f KB/s (%llu B) | CPU=%.1f%%\n",
-                eff_rate, hops_done, sweeps, dwell_ms, dt, pipe.bursts_sent, pipe.chunks_sent,
+                "%s iq-scan%s (%u Msps, fmt=%s): %d hops (%d sweeps, dwell=%dms) in %.2fs | bursts=%d chunks=%d max_chunk=%u samples=%llu | mux=%.1f KB/s (%llu B) | CPU=%.1f%%\n",
+                chip_tag, xspec ? "-xspec" : (want_mimo ? "-mimo" : ""), eff_rate,
+                (iq_fmt == WC_MUX_IQ_FMT_SC8) ? "sc8" : "raw14",
+                hops_done, sweeps, dwell_ms, dt, pipe.bursts_sent, pipe.chunks_sent,
                 pipe.max_chunk_samples, (unsigned long long)pipe.total_iq_samples,
                 (pipe.bytes_sent / 1024.0) / (dt > 0.001 ? dt : 0.001),
                 (unsigned long long)pipe.bytes_sent, cpu_pct);
     }
 
+    set_burst_param("wc_burst_mimo", 0u);
     pthread_cond_destroy(&pipe.cv_free);
     pthread_cond_destroy(&pipe.cv_full);
     pthread_mutex_destroy(&pipe.mu);
@@ -903,7 +1208,75 @@ static int selftest(void) {
     apply_dc_notch_n(dc2k, NFFT_MAX);
     for (int k = 1021; k <= 1027; k++)
         if (fabsf(dc2k[k] - (-95.0f)) > 0.1f) return 11;
-    puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, invalid samples, DC notch, sweeps)");
+
+    /* Verify --xspec complex cross-spectrum Welch averaging and >15 dB imbalance fallback */
+    {
+        const size_t n_wins = 64u;
+        const size_t ns = n_wins * NFFT;
+        uint32_t *mimo_buf = (uint32_t *)malloc(ns * 2u * sizeof(uint32_t));
+        if (!mimo_buf) return 12;
+        uint32_t rng = 0x58535043u;
+        for (size_t i = 0; i < ns; i++) {
+            float angle = 2.0f * (float)M_PI * 128.0f * (float)i / (float)NFFT;
+            float sig_i = 12.0f * cosf(angle), sig_q = 12.0f * sinf(angle);
+            rng = rng * 1664525u + 1013904223u;
+            float n0i = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 80.0f;
+            rng = rng * 1664525u + 1013904223u;
+            float n0q = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 80.0f;
+            rng = rng * 1664525u + 1013904223u;
+            float n1i = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 80.0f;
+            rng = rng * 1664525u + 1013904223u;
+            float n1q = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 80.0f;
+            int32_t i0 = (int32_t)lrintf(sig_i + n0i), q0 = (int32_t)lrintf(sig_q + n0q);
+            int32_t i1 = (int32_t)lrintf(sig_i + n1i), q1 = (int32_t)lrintf(sig_q + n1q);
+            mimo_buf[2u * i]      = ((uint32_t)q0 & 0x3fffu) | (((uint32_t)i0 & 0x3fffu) << 16);
+            mimo_buf[2u * i + 1u] = ((uint32_t)q1 & 0x3fffu) | (((uint32_t)i1 & 0x3fffu) << 16);
+        }
+        float pk1[NFFT], av1[NFFT], pkx[NFFT], avx[NFFT];
+        int fc1 = 0, fbx1 = 0, fcx = 0, fbx = 0;
+        compute_fft_dwell(mimo_buf, ns, 1, 0, 0, 0, 0, 0, -95.0f, re, im, pk1, av1, &fc1, &fbx1);
+        compute_fft_dwell(mimo_buf, ns, 1, 1, 0, 0, 0, 0, -95.0f, re, im, pkx, avx, &fcx, &fbx);
+        if (fcx != 64 || fbx != 0) { free(mimo_buf); return 13; }
+        /* Noise floor bin (away from +128) must be >= 4 dB lower in xspec than 1-chain avg */
+        if (avx[200] > av1[200] - 4.0f) { free(mimo_buf); return 14; }
+        /* Correlated tone at shifted bin (512 + 128 = 640) remains clearly above xspec floor */
+        if (avx[640] < avx[200] + 6.0f) { free(mimo_buf); return 15; }
+
+        /* Imbalance > 15 dB fallback (zero Path 1) */
+        for (size_t i = 0; i < ns; i++) mimo_buf[2u * i + 1u] = 0u;
+        compute_fft_dwell(mimo_buf, ns, 1, 1, 0, 0, 0, 0, -95.0f, re, im, pkx, avx, &fcx, &fbx);
+        if (fbx != 1) { free(mimo_buf); return 16; }
+        free(mimo_buf);
+    }
+
+    /* Verify Sc8 BFP auto-scaling + 20 MHz-normalized squelch */
+    {
+        uint32_t r14[256];
+        int8_t s8[512];
+        for (size_t k = 0; k < 256; k++) {
+            float ang = 2.0f * (float)M_PI * (float)k / 16.0f;
+            int32_t iv = (int32_t)lrintf(100.0f * cosf(ang));
+            int32_t qv = (int32_t)lrintf(100.0f * sinf(ang));
+            r14[k] = ((uint32_t)qv & 0x3fffu) | (((uint32_t)iv & 0x3fffu) << 16);
+        }
+        int16_t cal_t = encode_sc8_bfp_chunk(r14, 256, 1, 0.0f, 0.0f, -95.0f, s8);
+        /* Peak 100 / 8192 = -38.27 dBFS -> BFP adds +38.2 dB -> cal_t ~ -1332 */
+        if (cal_t > -1300 || cal_t < -1360) return 17;
+        float pwr_reconst = 0.0f;
+        for (size_t k = 0; k < 256; k++) {
+            float fi = (float)s8[2u * k] / 128.0f;
+            float fq = (float)s8[2u * k + 1u] / 128.0f;
+            pwr_reconst += fi * fi + fq * fq;
+        }
+        float dbm_reconst = 10.0f * log10f(pwr_reconst / 256.0f) + (float)cal_t * 0.1f;
+        float dbm_orig = 10.0f * log10f((100.0f * 100.0f) / (8192.0f * 8192.0f)) - 95.0f;
+        if (fabsf(dbm_reconst - dbm_orig) > 0.25f) return 18;
+
+        if (fabsf(compute_squelch_lin(6.0f, 20u) - powf(10.0f, 0.6f)) > 1e-3f) return 19;
+        if (fabsf(compute_squelch_lin(6.0f, 160u) - (1.0f + (powf(10.0f, 0.6f) - 1.0f) / 8.0f)) > 1e-3f) return 20;
+    }
+
+    puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, invalid samples, DC notch, xspec, Sc8 BFP, squelch, sweeps)");
     return 0;
 }
 
@@ -1095,6 +1468,9 @@ int main(int argc, char **argv) {
     int raw_db = 0;
     int iq_scan = 0;
     int iq_demod = 0;
+    int mimo = 0;
+    int xspec = 0;
+    uint8_t iq_fmt = WC_MUX_IQ_FMT_DENSE_RAW14;
     int dwell_ms = 110;
     float squelch_db = 6.0f;
     uint16_t center_mhz = 2442;
@@ -1113,6 +1489,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mux-v2")) mux_v2 = 1;
         else if (!strcmp(argv[i], "--iq-scan")) iq_scan = 1;
         else if (!strcmp(argv[i], "--iq-demod")) { iq_scan = 1; iq_demod = 1; }
+        else if (!strcmp(argv[i], "--mimo")) mimo = 1;
+        else if (!strcmp(argv[i], "--xspec")) { xspec = 1; iq_scan = 1; }
+        else if (!strcmp(argv[i], "--iq-fmt") && i + 1 < argc) {
+            const char *fmt_s = argv[++i];
+            if (!strcmp(fmt_s, "raw14") || !strcmp(fmt_s, "dense14")) iq_fmt = WC_MUX_IQ_FMT_DENSE_RAW14;
+            else if (!strcmp(fmt_s, "sc8")) iq_fmt = WC_MUX_IQ_FMT_SC8;
+            else {
+                fprintf(stderr, "invalid --iq-fmt '%s' (expected raw14 or sc8)\n", fmt_s);
+                return 2;
+            }
+        }
         else if (!strcmp(argv[i], "--dwell-ms") && i + 1 < argc) {
             dwell_ms = atoi(argv[++i]);
             if (dwell_ms < 5 || dwell_ms > 209) dwell_ms = 110;
@@ -1163,6 +1550,7 @@ int main(int argc, char **argv) {
                            (span_mhz == 80) ? 80u :
                            (span_mhz >= 160) ? 160u : 40u;
         return run_iq_scan(hops, n_hops, dwell_ms, dur, iq_rate, mux, mux_v2, iq_demod, raw_db,
+                           mimo, xspec, iq_fmt,
                            cal_offset, squelch_db, iface, session_token);
     }
 
@@ -1226,7 +1614,8 @@ int main(int argc, char **argv) {
     int hop_idx = 0;
 
     if (mux && mux_v2) {
-        if (emit_mt7925_mux_v2_hello(STDOUT_FILENO, report_rate_msps, report_rate_msps >= 320u,
+        if (emit_mt7925_mux_v2_hello(STDOUT_FILENO, report_rate_msps,
+                                     detect_is_mt7927() || report_rate_msps >= 320u,
                                      session_token, &bytes_sent) < 0) {
             failed = 1;
         }

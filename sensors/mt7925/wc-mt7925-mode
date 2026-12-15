@@ -56,28 +56,39 @@ case "$cmd" in
     chip="mt7925"
     has_320=false
     cont_iq=true
-    cont_iq_msps=40
+    link_spd=""
+    [ -n "$PCI_DEV" ] && link_spd="$(cat "$PCI_DEV/current_link_speed" 2>/dev/null || true)"
     if [ "$IS_MT7927" = "1" ]; then
       chip="mt7927"
       # True 320 Msps complex 14-bit IQ capture via UNI_CMD 0x30 (bw=4) on 6 GHz.
       has_320="$has_sdr"
       cont_iq=true
-      link_spd="$(cat "$PCI_DEV/current_link_speed" 2>/dev/null || true)"
       case "$link_spd" in
         8*GT/s*|16*GT/s*|32*GT/s*) cont_iq_msps=160 ;;
         *) cont_iq_msps=40 ;;
       esac
+    else
+      case "$link_spd" in
+        2.5*GT/s*) cont_iq_msps=40 ;;
+        *) cont_iq_msps=80 ;;
+      esac
+    fi
+    bands_json="[]"
+    supports_6ghz=false
+    if [ "$has_sdr" = "true" ]; then
+      bands_json="[2.4,5,6]"
+      supports_6ghz=true
     fi
     phy=$(get_phy)
-    if [ -e "$IQ_PATH" ]; then
+    if [ -e "$IQ_PATH" ] || sudo -n test -e "$IQ_PATH" 2>/dev/null; then
       mode="sdr"
       [ "$IS_MT7927" = "1" ] || phy=""
     else
       mode="${phy:+wifi7}"
       mode="${mode:-unloaded}"
     fi
-    printf "{\"wideband_160mhz_sdr\":%s,\"wideband_320mhz_sdr\":%s,\"continuous_iq\":%s,\"continuous_iq_max_msps\":%d,\"chip\":\"%s\",\"mode\":\"%s\",\"phy\":\"%s\",\"iq_path\":\"%s\",\"fft_bin\":\"%s\"}\n" \
-      "$has_sdr" "$has_320" "$cont_iq" "$cont_iq_msps" "$chip" "$mode" "$phy" "$IQ_PATH" "$FFT_BIN"
+    printf "{\"wideband_160mhz_sdr\":%s,\"wideband_320mhz_sdr\":%s,\"continuous_iq\":%s,\"continuous_iq_max_msps\":%d,\"bands_ghz\":%s,\"supports_6ghz\":%s,\"chip\":\"%s\",\"mode\":\"%s\",\"phy\":\"%s\",\"iq_path\":\"%s\",\"fft_bin\":\"%s\"}\n" \
+      "$has_sdr" "$has_320" "$cont_iq" "$cont_iq_msps" "$bands_json" "$supports_6ghz" "$chip" "$mode" "$phy" "$IQ_PATH" "$FFT_BIN"
     ;;
   sdr)
     require_idle_helpers

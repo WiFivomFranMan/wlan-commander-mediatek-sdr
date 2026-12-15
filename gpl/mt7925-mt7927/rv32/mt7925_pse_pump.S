@@ -51,7 +51,7 @@ wc25_rv32_pump:
 	addi	a4, a4, 0x400		/* a4 = 0x80000400 (PSE page alloc req) */
 	lui	a5, 0x82010		/* a5 = 0x82010000 (PSE enqueue to HIF) */
 	lui	s4, 0x1fff0		/* s4 = 0x1fff0000 (QCR1 tail-PID mask) */
-	addi	s5, zero, 32		/* s5 = max ring-lead slots (half ring) */
+	addi	s5, zero, 56		/* s5 = max ring-lead slots (56/64 = 224 KiB tolerance) */
 	addi	s9, zero, 4		/* s9 = min ring-lead slots (safety) */
 	lui	s6, 0x1
 	addi	s6, s6, -1		/* s6 = 0x0fff (12-bit PID mask / invalid) */
@@ -82,7 +82,7 @@ wc25_rv32_pump:
 	bne	s7, zero, .Lstamp_and_enq
 
 	/*
-	 * Wait until ICAP0 HEAD is stably 4..31 slots ahead of pid_slot so
+	 * Wait until ICAP0 HEAD is stably 4..55 slots ahead of pid_slot so
 	 * DMA never reads an in-flight or unwritten 4 KiB ring slot.
 	 * Double-read ICAP0 HEAD (0x820230b4) to filter async clock-domain glitches.
 	 */
@@ -97,7 +97,7 @@ wc25_rv32_pump:
 	sub	s2, s2, t2
 	andi	s2, s2, 0x3f
 	blt	s2, s9, .Lwait_head	/* lead < 4 slots: wait */
-	bge	s2, s5, .Lwait_head	/* lead >= 32 slots (wrapped): wait */
+	bge	s2, s5, .Lwait_head	/* lead >= 56 slots (near wrap): wait */
 
 .Lstamp_and_enq:
 	/* Stamp RXD0 header word (0x38001000) at 0xb0000000 | (pid << 15). */

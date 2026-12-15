@@ -377,6 +377,335 @@ static void run_wideband_test(uint32_t rate_msps, uint16_t center_mhz,
     free(wb_r); free(wb_i); free(s20_r); free(s20_i);
 }
 
+static uint32_t lcg_next(uint32_t *st) {
+    *st = (*st) * 1664525u + 1013904223u;
+    return *st;
+}
+
+static float rand_uniform(uint32_t *st) {
+    return (float)(lcg_next(st) >> 8) / 16777216.0f;
+}
+
+static void add_awgn(float *re, float *im, size_t n, float sigma_comp, uint32_t *rng) {
+    for (size_t i = 0; i < n; i++) {
+        float u1 = rand_uniform(rng);
+        if (u1 < 1e-7f) u1 = 1e-7f;
+        float u2 = rand_uniform(rng);
+        float r = sqrtf(-2.0f * logf(u1)) * sigma_comp;
+        float th = 2.0f * (float)M_PI * u2;
+        re[i] += r * cosf(th);
+        im[i] += r * sinf(th);
+    }
+}
+
+static void apply_fir3(const float *in_r, const float *in_i,
+                       float *out_r, float *out_i, size_t n,
+                       const float h[3]) {
+    for (size_t i = 0; i < n; i++) {
+        float ar = 0.0f, ai = 0.0f;
+        for (int t = 0; t < 3; t++) {
+            if (i >= (size_t)t) {
+                ar += h[t] * in_r[i - (size_t)t];
+                ai += h[t] * in_i[i - (size_t)t];
+            }
+        }
+        out_r[i] = ar;
+        out_i[i] = ai;
+    }
+}
+
+static void apply_cfo(float *re, float *im, size_t n, float cfo_hz, float fs_hz, float phase0) {
+    float w = 2.0f * (float)M_PI * cfo_hz / fs_hz;
+    for (size_t i = 0; i < n; i++) {
+        float a = phase0 + w * (float)i;
+        float cs = cosf(a), sn = sinf(a);
+        float xr = re[i], xi = im[i];
+        re[i] = xr * cs - xi * sn;
+        im[i] = xr * sn + xi * cs;
+    }
+}
+
+static void run_mimo_2rx_tests(void) {
+    printf("\n=== Testing 2x2 MIMO L-LTF MRC (notches, +3dB AWGN, fallbacks, DSSS dedup) ===\n");
+
+    /* 1. Complementary frequency-selective fading notch test:
+     *    h0 = [1, 0, -0.98], h1 = [1, 0, +0.98] -> both SISO chains 0%, 2-RX MRC 100% */
+    {
+        const size_t n20 = 4000u;
+        const size_t pad0 = 400u;
+        float *clean_r = (float *)calloc(n20, sizeof(float));
+        float *clean_i = (float *)calloc(n20, sizeof(float));
+        float *c0_r = (float *)calloc(n20, sizeof(float));
+        float *c0_i = (float *)calloc(n20, sizeof(float));
+        float *c1_r = (float *)calloc(n20, sizeof(float));
+        float *c1_i = (float *)calloc(n20, sizeof(float));
+        assert(clean_r && clean_i && c0_r && c0_i && c1_r && c1_i);
+
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-MIMO-NOTCH-54M", 0x41);
+        /* 54 Mbps (64-QAM, R=3/4) so deep spectral notch causes 100% SISO failure */
+        size_t ns = synth_ofdm_20m(mpdu, mlen, 0x03, 6, 3, 4, 288, 216, clean_r + pad0, clean_i + pad0);
+        assert(pad0 + ns < n20);
+        for (size_t i = 0; i < n20; i++) { clean_r[i] *= 1000.0f; clean_i[i] *= 1000.0f; }
+
+        const float h0[3] = { 1.0f, 0.0f, -0.98f };
+        const float h1[3] = { 1.0f, 0.0f, +0.98f };
+        apply_fir3(clean_r, clean_i, c0_r, c0_i, n20, h0);
+        apply_fir3(clean_r, clean_i, c1_r, c1_i, n20, h1);
+        apply_cfo(c0_r, c0_i, n20, +11500.0f, 20e6f, 0.3f);
+        apply_cfo(c1_r, c1_i, n20, +11500.0f, 20e6f, 2.1f);
+
+        uint32_t rng = 0x51500001u;
+        add_awgn(c0_r, c0_i, n20, 14.0f, &rng);
+        add_awgn(c1_r, c1_i, n20, 14.0f, &rng);
+
+        wc_ofdm_ctx_t *ctx = wc_ofdm_create(20);
+        assert(ctx != NULL);
+        rx_log_t l0 = {0}, l1 = {0}, l2 = {0};
+        size_t s0 = wc_ofdm_process_cf32(ctx, c0_r, c0_i, n20, 1000ULL, 5180, -95.0f, on_frame, &l0);
+        size_t s1 = wc_ofdm_process_cf32(ctx, c1_r, c1_i, n20, 1000ULL, 5180, -95.0f, on_frame, &l1);
+        size_t mrc = wc_ofdm_process_cf32_2rx(ctx, c0_r, c0_i, c1_r, c1_i, n20, 1000ULL, 5180, -95.0f, on_frame, &l2);
+        printf("  Complementary notch (h0=[1,0,-0.98], h1=[1,0,+0.98]): SISO0=%zu SISO1=%zu 2RX-MRC=%zu\n",
+               s0, s1, mrc);
+        assert(s0 == 0u && s1 == 0u && mrc == 1u);
+        assert(strcmp(l2.ssid[0], "WC-MIMO-NOTCH-54M") == 0);
+
+        /* Also verify interleaved DenseRaw14_2rx (word_stride=2) at 80 Msps */
+        const size_t n80 = n20 * 4u;
+        float *wb0_r = (float *)calloc(n80, sizeof(float));
+        float *wb0_i = (float *)calloc(n80, sizeof(float));
+        float *wb1_r = (float *)calloc(n80, sizeof(float));
+        float *wb1_i = (float *)calloc(n80, sizeof(float));
+        uint32_t *inter = (uint32_t *)calloc(n80 * 2u, sizeof(uint32_t));
+        assert(wb0_r && wb0_i && wb1_r && wb1_i && inter);
+        mix_into_wideband(c0_r, c0_i, n20, wb0_r, wb0_i, n80, 4u, -30.0f, 0.0f, 1.0f, 0u);
+        mix_into_wideband(c1_r, c1_i, n20, wb1_r, wb1_i, n80, 4u, -30.0f, 0.0f, 1.0f, 0u);
+        for (size_t i = 0; i < n80; i++) {
+            int32_t i0 = (int32_t)lrintf(wb0_r[i]); int32_t q0 = (int32_t)lrintf(wb0_i[i]);
+            int32_t i1 = (int32_t)lrintf(wb1_r[i]); int32_t q1 = (int32_t)lrintf(wb1_i[i]);
+            inter[2u * i + 0u] = (((uint32_t)i0 & 0x3fffu) << 16) | ((uint32_t)q0 & 0x3fffu);
+            inter[2u * i + 1u] = (((uint32_t)i1 & 0x3fffu) << 16) | ((uint32_t)q1 & 0x3fffu);
+        }
+        wc_ofdm_ctx_t *ctx80 = wc_ofdm_create(80);
+        assert(ctx80 != NULL);
+        rx_log_t l80 = {0};
+        size_t mrc80 = wc_ofdm_process_dense14_2rx(ctx80, inter, inter + 1, n80, 2u,
+                                                   0.0f, 0.0f, 0.0f, 0.0f, 0,
+                                                   2000ULL, 5210, -95.0f, on_frame, &l80);
+        printf("  80 Msps dense14_2rx interleaved notch: 2RX-MRC=%zu\n", mrc80);
+        assert(mrc80 == 1u && l80.ch[0] == 5180 && strcmp(l80.ssid[0], "WC-MIMO-NOTCH-54M") == 0);
+
+        wc_ofdm_destroy(ctx80);
+        wc_ofdm_destroy(ctx);
+        free(wb0_r); free(wb0_i); free(wb1_r); free(wb1_i); free(inter);
+        free(clean_r); free(clean_i); free(c0_r); free(c0_i); free(c1_r); free(c1_i);
+    }
+
+    /* 2. 20-seed AWGN +3 dB threshold test (SISO0 <=25%, SISO1 <=25%, 2-RX MRC >=95%) */
+    {
+        const size_t n20 = 3600u;
+        const size_t pad0 = 300u;
+        float *clean_r = (float *)calloc(n20, sizeof(float));
+        float *clean_i = (float *)calloc(n20, sizeof(float));
+        float *c0_r = (float *)malloc(n20 * sizeof(float));
+        float *c0_i = (float *)malloc(n20 * sizeof(float));
+        float *c1_r = (float *)malloc(n20 * sizeof(float));
+        float *c1_i = (float *)malloc(n20 * sizeof(float));
+        assert(clean_r && clean_i && c0_r && c0_i && c1_r && c1_i);
+
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-MIMO-AWGN-3DB", 0x42);
+        /* 12 Mbps (QPSK R=1/2) gives sharp waterfall between SISO and +3 dB MRC */
+        size_t ns = synth_ofdm_20m(mpdu, mlen, 0x05, 2, 1, 2, 96, 48, clean_r + pad0, clean_i + pad0);
+        assert(pad0 + ns < n20);
+        for (size_t i = 0; i < n20; i++) { clean_r[i] *= 1000.0f; clean_i[i] *= 1000.0f; }
+
+        wc_ofdm_ctx_t *ctx = wc_ofdm_create(20);
+        assert(ctx != NULL);
+
+        int ok0 = 0, ok1 = 0, ok_mrc = 0;
+        for (int seed = 0; seed < 20; seed++) {
+            memcpy(c0_r, clean_r, n20 * sizeof(float));
+            memcpy(c0_i, clean_i, n20 * sizeof(float));
+            memcpy(c1_r, clean_r, n20 * sizeof(float));
+            memcpy(c1_i, clean_i, n20 * sizeof(float));
+            apply_cfo(c0_r, c0_i, n20, +7500.0f, 20e6f, 0.4f);
+            apply_cfo(c1_r, c1_i, n20, +7500.0f, 20e6f, 1.9f);
+            uint32_t r0 = 0x10000u + (uint32_t)seed * 997u;
+            uint32_t r1 = 0x90000u + (uint32_t)seed * 997u;
+            /* sigma_comp = 47.5 (~4.5 dB SNR per chain, ~7.5 dB post-MRC for QPSK R=1/2) */
+            add_awgn(c0_r, c0_i, n20, 47.5f, &r0);
+            add_awgn(c1_r, c1_i, n20, 47.5f, &r1);
+
+            rx_log_t l0 = {0}, l1 = {0}, l2 = {0};
+            if (wc_ofdm_process_cf32(ctx, c0_r, c0_i, n20, 3000ULL, 5180, -95.0f, NULL, &l0) == 1u) ok0++;
+            if (wc_ofdm_process_cf32(ctx, c1_r, c1_i, n20, 3000ULL, 5180, -95.0f, NULL, &l1) == 1u) ok1++;
+            if (wc_ofdm_process_cf32_2rx(ctx, c0_r, c0_i, c1_r, c1_i, n20, 3000ULL, 5180, -95.0f, NULL, &l2) == 1u) ok_mrc++;
+        }
+        printf("  20-seed AWGN +3 dB threshold: SISO0=%d/20 (%d%%) SISO1=%d/20 (%d%%) 2RX-MRC=%d/20 (%d%%)\n",
+               ok0, ok0 * 5, ok1, ok1 * 5, ok_mrc, ok_mrc * 5);
+        assert(ok0 <= 5 && ok1 <= 5 && ok_mrc >= 19);
+
+        wc_ofdm_destroy(ctx);
+        free(clean_r); free(clean_i); free(c0_r); free(c0_i); free(c1_r); free(c1_i);
+    }
+
+    /* 3. Dead-chain, DC-rail, low-SNR, and CFO-mismatch fallback tests (100% decode) */
+    {
+        const size_t n20 = 3600u;
+        const size_t pad0 = 300u;
+        float *clean_r = (float *)calloc(n20, sizeof(float));
+        float *clean_i = (float *)calloc(n20, sizeof(float));
+        float *bad_r = (float *)calloc(n20, sizeof(float));
+        float *bad_i = (float *)calloc(n20, sizeof(float));
+        float *c0_r = (float *)malloc(n20 * sizeof(float));
+        float *c0_i = (float *)malloc(n20 * sizeof(float));
+        assert(clean_r && clean_i && bad_r && bad_i && c0_r && c0_i);
+
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-MIMO-FALLBACK", 0x43);
+        size_t ns = synth_ofdm_20m(mpdu, mlen, 0x0d, 1, 1, 2, 48, 24, clean_r + pad0, clean_i + pad0);
+        assert(pad0 + ns < n20);
+        for (size_t i = 0; i < n20; i++) { clean_r[i] *= 1000.0f; clean_i[i] *= 1000.0f; }
+
+        wc_ofdm_ctx_t *ctx = wc_ofdm_create(20);
+        assert(ctx != NULL);
+
+        /* 3a. Dead chain 1 (zeros) and dead chain 0 (zeros) */
+        memset(bad_r, 0, n20 * sizeof(float));
+        memset(bad_i, 0, n20 * sizeof(float));
+        assert(wc_ofdm_process_cf32_2rx(ctx, clean_r, clean_i, bad_r, bad_i, n20, 4000ULL, 5180, -95.0f, NULL, NULL) == 1u);
+        assert(wc_ofdm_process_cf32_2rx(ctx, bad_r, bad_i, clean_r, clean_i, n20, 4000ULL, 5180, -95.0f, NULL, NULL) == 1u);
+
+        /* 3b. DC-railed chain 1 (constant +8000) */
+        for (size_t i = 0; i < n20; i++) { bad_r[i] = 8000.0f; bad_i[i] = -8000.0f; }
+        assert(wc_ofdm_process_cf32_2rx(ctx, clean_r, clean_i, bad_r, bad_i, n20, 4000ULL, 5180, -95.0f, NULL, NULL) == 1u);
+
+        /* 3c. No-antenna noise-only chain 1 (SNR < 0.5) */
+        memset(bad_r, 0, n20 * sizeof(float));
+        memset(bad_i, 0, n20 * sizeof(float));
+        uint32_t rn = 0x777u;
+        add_awgn(bad_r, bad_i, n20, 150.0f, &rn);
+        assert(wc_ofdm_process_cf32_2rx(ctx, clean_r, clean_i, bad_r, bad_i, n20, 4000ULL, 5180, -95.0f, NULL, NULL) == 1u);
+
+        /* 3d. CFO-mismatch fallback (+10 kHz on chain 0 vs +95 kHz on chain 1) */
+        memcpy(c0_r, clean_r, n20 * sizeof(float));
+        memcpy(c0_i, clean_i, n20 * sizeof(float));
+        memcpy(bad_r, clean_r, n20 * sizeof(float));
+        memcpy(bad_i, clean_i, n20 * sizeof(float));
+        apply_cfo(c0_r, c0_i, n20, +10000.0f, 20e6f, 0.0f);
+        apply_cfo(bad_r, bad_i, n20, +95000.0f, 20e6f, 0.7f);
+        rx_log_t lcfo = {0};
+        size_t got_cfo = wc_ofdm_process_cf32_2rx(ctx, c0_r, c0_i, bad_r, bad_i, n20, 4000ULL, 5180, -95.0f, on_frame, &lcfo);
+        assert(got_cfo == 1u && strcmp(lcfo.ssid[0], "WC-MIMO-FALLBACK") == 0);
+        printf("  Dead-chain / DC-rail / low-SNR / CFO-mismatch fallbacks: ALL 100%% decoded\n");
+
+        wc_ofdm_destroy(ctx);
+        free(clean_r); free(clean_i); free(bad_r); free(bad_i); free(c0_r); free(c0_i);
+    }
+
+    /* 4. Dual-chain 2.4 GHz DSSS duplicate suppression (+-4 us matching mpdu_len & crc32) */
+    {
+        const size_t n20 = 12000u;
+        float *d0_r = (float *)calloc(n20, sizeof(float));
+        float *d0_i = (float *)calloc(n20, sizeof(float));
+        float *d1_r = (float *)calloc(n20, sizeof(float));
+        float *d1_i = (float *)calloc(n20, sizeof(float));
+        assert(d0_r && d0_i && d1_r && d1_i);
+
+        static const int8_t kB11[11] = { 1, -1, 1, 1, -1, 1, 1, 1, -1, -1, -1 };
+        float b20[20];
+        for (int m = 0; m < 20; m++) {
+            float a = (float)m * 11.0f / 20.0f, b = (float)(m + 1) * 11.0f / 20.0f, acc = 0.0f;
+            for (int c = 0; c < 11; c++) {
+                float lo = a > (float)c ? a : (float)c;
+                float hi = b < (float)(c + 1) ? b : (float)(c + 1);
+                if (hi > lo) acc += (hi - lo) * (float)kB11[c];
+            }
+            b20[m] = acc;
+        }
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-2G-DSSS-2RX", 0x44);
+        uint8_t raw_bits[4096];
+        size_t nb = 0;
+        for (int i = 0; i < 56; i++) raw_bits[nb++] = 0u;
+        for (int i = 0; i < 16; i++) raw_bits[nb++] = (uint8_t)((0x05cfu >> i) & 1u);
+        size_t hdr_off = nb;
+        uint16_t lus = (uint16_t)(mlen * 4u);
+        for (int i = 0; i < 8; i++)  raw_bits[nb++] = (0x14u >> i) & 1u;
+        for (int i = 0; i < 8; i++)  raw_bits[nb++] = 0u;
+        for (int i = 0; i < 16; i++) raw_bits[nb++] = (uint8_t)((lus >> i) & 1u);
+        uint16_t crc16 = 0xffffu;
+        for (int i = 0; i < 32; i++) {
+            uint16_t fb = ((uint16_t)raw_bits[hdr_off + (size_t)i] ^ (crc16 >> 15)) & 1u;
+            crc16 = (uint16_t)((crc16 << 1) ^ (fb ? 0x1021u : 0u));
+        }
+        crc16 = (uint16_t)(~crc16);
+        for (int i = 0; i < 16; i++) raw_bits[nb++] = (uint8_t)((crc16 >> (15 - i)) & 1u);
+        for (size_t bi = 0; bi < mlen; bi++) {
+            for (int b = 0; b < 8; b++) raw_bits[nb++] = (mpdu[bi] >> b) & 1u;
+        }
+        uint32_t tx_sc = 0x6bu;
+        uint8_t scr_bits[4096];
+        for (size_t i = 0; i < nb; i++) {
+            uint8_t sb = (uint8_t)((raw_bits[i] ^ ((tx_sc >> 3) & 1u) ^ ((tx_sc >> 6) & 1u)) & 1u);
+            tx_sc = ((tx_sc << 1) | sb) & 0x7fu;
+            scr_bits[i] = sb;
+        }
+        float pr = 1.0f, pi = 0.0f;
+        size_t sp = 20u, bi = 0;
+        while (bi < nb && (sp + 1u) * 20u + 40u <= n20) {
+            if (bi < hdr_off) {
+                if (scr_bits[bi++]) { pr = -pr; pi = -pi; }
+            } else {
+                uint8_t b0 = scr_bits[bi++], b1 = scr_bits[bi++];
+                float nr = pr, ni = pi;
+                if (b0 == 0 && b1 == 1)      { nr = -pi; ni =  pr; }
+                else if (b0 == 1 && b1 == 1) { nr = -pr; ni = -pi; }
+                else if (b0 == 1 && b1 == 0) { nr =  pi; ni = -pr; }
+                pr = nr; pi = ni;
+            }
+            for (int m = 0; m < 20; m++) {
+                float vr = pr * b20[m] * 500.0f, vi = pi * b20[m] * 500.0f;
+                d0_r[sp * 20u + (size_t)m] = vr;
+                d0_i[sp * 20u + (size_t)m] = vi;
+                /* Shift chain 1 by +2 us (40 samples) to verify +-4 us duplicate window */
+                d1_r[sp * 20u + 40u + (size_t)m] = vr;
+                d1_i[sp * 20u + 40u + (size_t)m] = vi;
+            }
+            sp++;
+        }
+
+        wc_ofdm_ctx_t *ctx = wc_ofdm_create(20);
+        assert(ctx != NULL);
+        rx_log_t ldsss = {0};
+        size_t got = wc_ofdm_process_cf32_2rx(ctx, d0_r, d0_i, d1_r, d1_i, n20, 5000ULL, 2437, -90.0f, on_frame, &ldsss);
+        printf("  2.4 GHz 2-RX DSSS duplicate suppression (20 Msps): %zu emitted (expect 1)\n", got);
+        assert(got == 1u && ldsss.count == 1 && strcmp(ldsss.ssid[0], "WC-2G-DSSS-2RX") == 0);
+        wc_ofdm_destroy(ctx);
+
+        /* Also exercise 320 Msps 2.4 GHz 2-RX pre-decimation + 4-pass lockstep PFB */
+        const uint32_t M320 = 16u;
+        const size_t n320 = n20 * M320;
+        float *w0r = (float *)calloc(n320, sizeof(float));
+        float *w0i = (float *)calloc(n320, sizeof(float));
+        float *w1r = (float *)calloc(n320, sizeof(float));
+        float *w1i = (float *)calloc(n320, sizeof(float));
+        assert(w0r && w0i && w1r && w1i);
+        mix_into_wideband(d0_r, d0_i, n20, w0r, w0i, n320, M320, -5.0f, +12000.0f, 1.0f, 0u);
+        mix_into_wideband(d1_r, d1_i, n20, w1r, w1i, n320, M320, -5.0f, +12000.0f, 1.0f, 0u);
+        wc_ofdm_ctx_t *ctx320 = wc_ofdm_create(320);
+        assert(ctx320 != NULL);
+        rx_log_t l320 = {0};
+        size_t got320 = wc_ofdm_process_cf32_2rx(ctx320, w0r, w0i, w1r, w1i, n320, 6000ULL, 2442, -90.0f, on_frame, &l320);
+        printf("  2.4 GHz 2-RX 320 Msps pre-decim + lockstep PFB DSSS dedup: %zu emitted (expect 1)\n", got320);
+        assert(got320 == 1u && l320.count == 1 && l320.ch[0] == 2437 && strcmp(l320.ssid[0], "WC-2G-DSSS-2RX") == 0);
+        wc_ofdm_destroy(ctx320);
+        free(w0r); free(w0i); free(w1r); free(w1i);
+        free(d0_r); free(d0_i); free(d1_r); free(d1_i);
+    }
+}
+
 int main(void) {
     /* Test 1: 160 Msps (8 x 20 MHz), 4 simultaneous beacons at 6/12/24/36 Mbps */
     {
@@ -533,6 +862,8 @@ int main(void) {
         wc_ofdm_destroy(ctx);
         free(wb_r); free(wb_i); free(s20_r); free(s20_i);
     }
+
+    run_mimo_2rx_tests();
 
     printf("\nALL_OFDM_DEMOD_TESTS_PASSED\n");
     return 0;

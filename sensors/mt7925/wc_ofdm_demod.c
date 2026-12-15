@@ -277,6 +277,17 @@ struct wc_ofdm_ctx {
     float *in_r;
     float *in_i;
 
+    /* Lazily allocated 2x2 MIMO chain-1 buffers */
+    size_t max_dec1_len;
+    float *dec1_r;
+    float *dec1_i;
+    size_t max_sub1_len;
+    float *sub1_r[MAX_CHANNELS];
+    float *sub1_i[MAX_CHANNELS];
+    size_t max_in1_len;
+    float *in1_r;
+    float *in1_i;
+
     /* Viterbi traceback buffer: max_bits * 64 bytes (~1.2 MB) */
     uint8_t *vit_tb;
     float *llr_depunc;
@@ -284,22 +295,48 @@ struct wc_ofdm_ctx {
     uint8_t mpdu_buf[WC_OFDM_MAX_MPDU + 16];
 };
 
-static int ensure_sub_cap(wc_ofdm_ctx_t *ctx, size_t need_sub) {
-    if (need_sub <= ctx->max_sub_len) return 0;
-    size_t cap = need_sub + 1024;
-    for (uint32_t c = 0; c < ctx->n_ch; c++) {
-        float *nr = (float *)realloc(ctx->sub_r[c], cap * sizeof(float));
-        float *ni = (float *)realloc(ctx->sub_i[c], cap * sizeof(float));
+static int ensure_pair_cap(float **pr, float **pi, size_t *pcap, size_t need) {
+    if (need <= *pcap) return 0;
+    size_t cap = need + 1024u;
+    float *nr = (float *)realloc(*pr, cap * sizeof(float));
+    float *ni = (float *)realloc(*pi, cap * sizeof(float));
+    if (!nr || !ni) {
+        if (nr) *pr = nr;
+        if (ni) *pi = ni;
+        return -1;
+    }
+    *pr = nr;
+    *pi = ni;
+    *pcap = cap;
+    return 0;
+}
+
+static int ensure_sub_arr_cap(uint32_t n_ch,
+                              float *sr[MAX_CHANNELS], float *si[MAX_CHANNELS],
+                              size_t *pcap, size_t need_sub) {
+    if (need_sub <= *pcap) return 0;
+    size_t cap = need_sub + 1024u;
+    for (uint32_t c = 0; c < n_ch; c++) {
+        float *nr = (float *)realloc(sr[c], cap * sizeof(float));
+        float *ni = (float *)realloc(si[c], cap * sizeof(float));
         if (!nr || !ni) {
-            if (nr) ctx->sub_r[c] = nr;
-            if (ni) ctx->sub_i[c] = ni;
+            if (nr) sr[c] = nr;
+            if (ni) si[c] = ni;
             return -1;
         }
-        ctx->sub_r[c] = nr;
-        ctx->sub_i[c] = ni;
+        sr[c] = nr;
+        si[c] = ni;
     }
-    ctx->max_sub_len = cap;
+    *pcap = cap;
     return 0;
+}
+
+static int ensure_sub_cap(wc_ofdm_ctx_t *ctx, size_t need_sub) {
+    return ensure_sub_arr_cap(ctx->n_ch, ctx->sub_r, ctx->sub_i, &ctx->max_sub_len, need_sub);
+}
+
+static int ensure_sub1_cap(wc_ofdm_ctx_t *ctx, size_t need_sub) {
+    return ensure_sub_arr_cap(ctx->n_ch, ctx->sub1_r, ctx->sub1_i, &ctx->max_sub1_len, need_sub);
 }
 
 wc_ofdm_ctx_t *wc_ofdm_create(uint32_t rate_msps) {
@@ -408,11 +445,17 @@ void wc_ofdm_destroy(wc_ofdm_ctx_t *ctx) {
     for (uint32_t c = 0; c < MAX_CHANNELS; c++) {
         free(ctx->sub_r[c]);
         free(ctx->sub_i[c]);
+        free(ctx->sub1_r[c]);
+        free(ctx->sub1_i[c]);
     }
     free(ctx->in_r);
     free(ctx->in_i);
+    free(ctx->in1_r);
+    free(ctx->in1_i);
     free(ctx->dec_r);
     free(ctx->dec_i);
+    free(ctx->dec1_r);
+    free(ctx->dec1_i);
     free(ctx->vit_tb);
     free(ctx->llr_depunc);
     free(ctx->dec_bits);
@@ -513,6 +556,103 @@ static void demap_symbol(const float *eq_r, const float *eq_i, int n_bpsc, float
             llr_out[6 * k + 5] = t2 - fabsf(fabsf(y) - t4);
         }
     }
+}
+
+static void depunc_symbol_llrs(wc_ofdm_ctx_t *ctx, const float *deint_llr,
+                               const rate_info_t *ri, size_t *dep_n, uint32_t *punc_phase) {
+    size_t dn = *dep_n;
+    uint32_t ph = *punc_phase;
+    if (ri->code_num == 1 && ri->code_den == 2) {
+        for (int k = 0; k < ri->n_cbps && dn < MAX_CODED_BITS; k++) {
+            ctx->llr_depunc[dn++] = deint_llr[k];
+        }
+    } else if (ri->code_num == 2 && ri->code_den == 3) {
+        /* 3 coded bits -> [c0, c1, c2, 0.0] */
+        for (int k = 0; k < ri->n_cbps && dn + 2u < MAX_CODED_BITS; k++) {
+            ctx->llr_depunc[dn++] = deint_llr[k];
+            ph++;
+            if (ph == 3u) {
+                ctx->llr_depunc[dn++] = 0.0f;
+                ph = 0u;
+            }
+        }
+    } else {
+        /* Rate 3/4: 4 coded bits -> [c0, c1, c2, 0.0, 0.0, c3] */
+        for (int k = 0; k < ri->n_cbps && dn + 3u < MAX_CODED_BITS; k++) {
+            if (ph == 3u) {
+                ctx->llr_depunc[dn++] = 0.0f;
+                ctx->llr_depunc[dn++] = 0.0f;
+                ctx->llr_depunc[dn++] = deint_llr[k];
+                ph = 0u;
+            } else {
+                ctx->llr_depunc[dn++] = deint_llr[k];
+                ph++;
+            }
+        }
+    }
+    *dep_n = dn;
+    *punc_phase = ph;
+}
+
+static int decode_and_emit_mpdu(wc_ofdm_ctx_t *ctx, size_t dep_n,
+                                uint32_t total_data_bits, uint16_t psdu_len,
+                                const rate_info_t *ri,
+                                uint64_t start_ts_us, size_t ltf1, uint16_t ch_mhz,
+                                float rssi_f, wc_ofdm_frame_cb cb, void *user) {
+    int n_dec_bits = (int)(dep_n / 2u);
+    if (n_dec_bits < (int)total_data_bits || n_dec_bits > MAX_DATA_BITS) {
+        return 0;
+    }
+    viterbi_decode(ctx, ctx->llr_depunc, n_dec_bits, 0, ctx->dec_bits);
+
+    /* Descramble using IEEE 802.11 S(x) = x^7 + x^4 + 1.
+     * First 7 bits of SERVICE are 0 before scrambling, so dec_bits[0..6] are the
+     * first 7 scrambler output bits. Reconstruct the LFSR state after bit 6. */
+    uint32_t sc = 0;
+    for (int b = 0; b < 7; b++) {
+        sc = (sc << 1) | (ctx->dec_bits[b] & 1u);
+    }
+    /* Advance through remaining 9 bits of SERVICE (bits 7..15) */
+    uint16_t service_rest = 0;
+    for (int b = 7; b < 16; b++) {
+        uint32_t fb = ((sc >> 6) ^ (sc >> 3)) & 1u;
+        sc = ((sc << 1) | fb) & 0x7fu;
+        service_rest |= (uint16_t)(((ctx->dec_bits[b] ^ fb) & 1u) << (b - 7));
+    }
+    if (service_rest != 0u) {
+        return 0;
+    }
+
+    for (uint16_t bi = 0; bi < psdu_len; bi++) {
+        uint8_t byte_val = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            uint32_t fb = ((sc >> 6) ^ (sc >> 3)) & 1u;
+            sc = ((sc << 1) | fb) & 0x7fu;
+            uint8_t dbit = (uint8_t)((ctx->dec_bits[16u + (size_t)bi * 8u + (size_t)bit] ^ fb) & 1u);
+            byte_val |= (uint8_t)(dbit << bit);
+        }
+        ctx->mpdu_buf[bi] = byte_val;
+    }
+
+    /* Verify 32-bit IEEE 802.11 FCS CRC-32 */
+    uint32_t calc_crc = wc_ofdm_crc32(ctx->mpdu_buf, (size_t)psdu_len - 4u);
+    uint32_t pkt_crc = (uint32_t)ctx->mpdu_buf[psdu_len - 4u]
+                     | ((uint32_t)ctx->mpdu_buf[psdu_len - 3u] << 8)
+                     | ((uint32_t)ctx->mpdu_buf[psdu_len - 2u] << 16)
+                     | ((uint32_t)ctx->mpdu_buf[psdu_len - 1u] << 24);
+    if (calc_crc != pkt_crc) {
+        return 0;
+    }
+
+    wc_ofdm_frame_t frame;
+    frame.ts_us = start_ts_us + (uint64_t)(ltf1 / 20u); /* 20 samples = 1 us */
+    frame.channel_mhz = ch_mhz;
+    frame.rate_500kbps = ri->rate_500kbps;
+    frame.rssi_dbm = (int8_t)lrintf(rssi_f);
+    frame.mpdu_len = psdu_len;
+    frame.mpdu = ctx->mpdu_buf;
+    if (cb) cb(&frame, user);
+    return 1;
 }
 
 /* ---- Single 20 MHz subchannel Clause 17 OFDM demodulator ---- */
@@ -814,89 +954,578 @@ static size_t demod_channel_20m(wc_ofdm_ctx_t *ctx,
             for (int k = 0; k < ri->n_cbps; k++) deint_llr[k] = raw_llr[deint_map[k]];
 
             /* Depuncture into rate-1/2 LLR stream */
-            if (ri->code_num == 1 && ri->code_den == 2) {
-                for (int k = 0; k < ri->n_cbps && dep_n < MAX_CODED_BITS; k++) {
-                    ctx->llr_depunc[dep_n++] = deint_llr[k];
+            depunc_symbol_llrs(ctx, deint_llr, ri, &dep_n, &punc_phase);
+        }
+
+        if (decode_and_emit_mpdu(ctx, dep_n, total_data_bits, psdu_len, ri,
+                                 start_ts_us, ltf1, ch_mhz, rssi_f, cb, user)) {
+            decoded_frames++;
+            pos = pkt_end;
+        } else {
+            pos = ltf1 + 64u;
+        }
+    }
+
+    return decoded_frames;
+}
+
+/* ---- 2x2 MIMO L-LTF Maximal-Ratio Combining (MRC) 20 MHz OFDM demodulator ---- */
+static void ltf_correlate_2rx(const float *sr0, const float *si0,
+                              const float *sr1, const float *si1,
+                              size_t idx, float cfo0, float cfo1,
+                              float *out_score, float *out_s0, float *out_s1) {
+    float dc0 = cosf(cfo0), ds0 = sinf(cfo0);
+    float dc1 = cosf(cfo1), ds1 = sinf(cfo1);
+    float x0r = 0.0f, x0i = 0.0f, ep0 = 0.0f, sum0r = 0.0f, sum0i = 0.0f;
+    float x1r = 0.0f, x1i = 0.0f, ep1 = 0.0f, sum1r = 0.0f, sum1i = 0.0f;
+    float cs0 = 1.0f, sn0 = 0.0f;
+    float cs1 = 1.0f, sn1 = 0.0f;
+    for (int k = 0; k < 64; k++) {
+        float lr = g_ltf_t_r[k], li = g_ltf_t_i[k];
+
+        float r0 = sr0[idx + (size_t)k], i0 = si0[idx + (size_t)k];
+        sum0r += r0; sum0i += i0;
+        float d0r = r0 * cs0 + i0 * sn0;
+        float d0i = i0 * cs0 - r0 * sn0;
+        x0r += d0r * lr + d0i * li;
+        x0i += d0i * lr - d0r * li;
+        ep0 += d0r * d0r + d0i * d0i;
+        float ncs0 = cs0 * dc0 - sn0 * ds0;
+        sn0 = sn0 * dc0 + cs0 * ds0;
+        cs0 = ncs0;
+
+        float r1 = sr1[idx + (size_t)k], i1 = si1[idx + (size_t)k];
+        sum1r += r1; sum1i += i1;
+        float d1r = r1 * cs1 + i1 * sn1;
+        float d1i = i1 * cs1 - r1 * sn1;
+        x1r += d1r * lr + d1i * li;
+        x1i += d1i * lr - d1r * li;
+        ep1 += d1r * d1r + d1i * d1i;
+        float ncs1 = cs1 * dc1 - sn1 * ds1;
+        sn1 = sn1 * dc1 + cs1 * ds1;
+        cs1 = ncs1;
+    }
+
+    /* Exclude DC-railed / constant chains so a stuck ADC rail cannot swamp ep_tot */
+    float ac0 = ep0 - (sum0r * sum0r + sum0i * sum0i) * (1.0f / 64.0f);
+    float ac1 = ep1 - (sum1r * sum1r + sum1i * sum1i) * (1.0f / 64.0f);
+    if (ac0 < 1e-4f || ac0 < 1e-4f * ep0) { ep0 = 0.0f; x0r = 0.0f; x0i = 0.0f; }
+    if (ac1 < 1e-4f || ac1 < 1e-4f * ep1) { ep1 = 0.0f; x1r = 0.0f; x1i = 0.0f; }
+
+    float n0 = x0r * x0r + x0i * x0i;
+    float n1 = x1r * x1r + x1i * x1i;
+    float ep_tot = ep0 + ep1;
+    float s_comb = (ep_tot > 1e-6f) ? ((n0 + n1) / ep_tot) : 0.0f;
+    /* Guard individual-chain score against near-zero/dead-chain noise floor spikes */
+    float min_ep = ep_tot * 0.05f;
+    if (min_ep < 1e-6f) min_ep = 1e-6f;
+    float s0 = (ep0 > min_ep) ? (n0 / ep0) : 0.0f;
+    float s1 = (ep1 > min_ep) ? (n1 / ep1) : 0.0f;
+
+    float best = s_comb;
+    if (s0 > best) best = s0;
+    if (s1 > best) best = s1;
+    if (out_s0) *out_s0 = s0;
+    if (out_s1) *out_s1 = s1;
+    *out_score = best;
+}
+
+static size_t demod_channel_20m_2rx(wc_ofdm_ctx_t *ctx,
+                                    const float *sr0, const float *si0,
+                                    const float *sr1, const float *si1,
+                                    size_t n,
+                                    uint64_t start_ts_us, uint16_t ch_mhz, float cal_db,
+                                    wc_ofdm_frame_cb cb, void *user) {
+    if (n < 400u) return 0;
+
+    size_t decoded_frames = 0;
+    size_t pos = 0;
+
+    while (pos + 400u < n) {
+        /* 1. Joint 2-chain 16-sample Schmidl-Cox packet detector */
+        float c0_r = 0.0f, c0_i = 0.0f, p0_0 = 0.0f, p0_1 = 0.0f, dc0_r = 0.0f, dc0_i = 0.0f;
+        float c1_r = 0.0f, c1_i = 0.0f, p1_0 = 0.0f, p1_1 = 0.0f, dc1_r = 0.0f, dc1_i = 0.0f;
+        for (int k = 0; k < 16; k++) {
+            float x0r = sr0[pos + (size_t)k], x0i = si0[pos + (size_t)k];
+            float y0r = sr0[pos + (size_t)k + 16u], y0i = si0[pos + (size_t)k + 16u];
+            c0_r += x0r * y0r + x0i * y0i;
+            c0_i += x0i * y0r - x0r * y0i;
+            p0_0 += x0r * x0r + x0i * x0i;
+            p0_1 += y0r * y0r + y0i * y0i;
+            dc0_r += x0r; dc0_i += x0i;
+
+            float x1r = sr1[pos + (size_t)k], x1i = si1[pos + (size_t)k];
+            float y1r = sr1[pos + (size_t)k + 16u], y1i = si1[pos + (size_t)k + 16u];
+            c1_r += x1r * y1r + x1i * y1i;
+            c1_i += x1i * y1r - x1r * y1i;
+            p1_0 += x1r * x1r + x1i * x1i;
+            p1_1 += y1r * y1r + y1i * y1i;
+            dc1_r += x1r; dc1_i += x1i;
+        }
+        float ac0_sc = p0_0 - (dc0_r * dc0_r + dc0_i * dc0_i) * (1.0f / 16.0f);
+        float ac1_sc = p1_0 - (dc1_r * dc1_r + dc1_i * dc1_i) * (1.0f / 16.0f);
+        if (ac0_sc < 1e-4f || ac0_sc < 1e-4f * p0_0) { c0_r = c0_i = p0_0 = p0_1 = 0.0f; }
+        if (ac1_sc < 1e-4f || ac1_sc < 1e-4f * p1_0) { c1_r = c1_i = p1_0 = p1_1 = 0.0f; }
+
+        float cc_r = c0_r + c1_r, cc_i = c0_i + c1_i;
+        float cp_0 = p0_0 + p1_0, cp_1 = p0_1 + p1_1;
+        float d_tot = cp_0 * cp_1;
+        if (d_tot < 1e-6f) {
+            pos += 8u;
+            continue;
+        }
+        float m_c = (cc_r * cc_r + cc_i * cc_i) / d_tot;
+        float m_0 = (p0_0 * p0_1 > 1e-6f) ? ((c0_r * c0_r + c0_i * c0_i) / (p0_0 * p0_1)) : 0.0f;
+        float m_1 = (p1_0 * p1_1 > 1e-6f) ? ((c1_r * c1_r + c1_i * c1_i) / (p1_0 * p1_1)) : 0.0f;
+        float m_init = fmaxf(m_c, fmaxf(m_0, m_1));
+        if (m_init < 0.55f) {
+            pos += 8u;
+            continue;
+        }
+
+        /* Confirm sustained L-STF plateau (>= 3 hits) and accumulate per-chain coarse CFO */
+        int hits_joint = 1;
+        int hits0 = (m_0 >= 0.50f) ? 1 : 0;
+        int hits1 = (m_1 >= 0.50f) ? 1 : 0;
+        float sum_c0r = (m_0 >= 0.50f) ? c0_r : 0.0f, sum_c0i = (m_0 >= 0.50f) ? c0_i : 0.0f;
+        float sum_c1r = (m_1 >= 0.50f) ? c1_r : 0.0f, sum_c1i = (m_1 >= 0.50f) ? c1_i : 0.0f;
+        float sum_ccr = cc_r, sum_cci = cc_i;
+
+        for (int s = 1; s < 5 && pos + (size_t)s * 16u + 32u < n; s++) {
+            size_t q = pos + (size_t)s * 16u;
+            float t0r = 0.0f, t0i = 0.0f, tp0_0 = 0.0f, tp0_1 = 0.0f, ts0r = 0.0f, ts0i = 0.0f;
+            float t1r = 0.0f, t1i = 0.0f, tp1_0 = 0.0f, tp1_1 = 0.0f, ts1r = 0.0f, ts1i = 0.0f;
+            for (int k = 0; k < 16; k++) {
+                float x0r = sr0[q + (size_t)k], x0i = si0[q + (size_t)k];
+                float y0r = sr0[q + (size_t)k + 16u], y0i = si0[q + (size_t)k + 16u];
+                t0r += x0r * y0r + x0i * y0i;
+                t0i += x0i * y0r - x0r * y0i;
+                tp0_0 += x0r * x0r + x0i * x0i;
+                tp0_1 += y0r * y0r + y0i * y0i;
+                ts0r += x0r; ts0i += x0i;
+
+                float x1r = sr1[q + (size_t)k], x1i = si1[q + (size_t)k];
+                float y1r = sr1[q + (size_t)k + 16u], y1i = si1[q + (size_t)k + 16u];
+                t1r += x1r * y1r + x1i * y1i;
+                t1i += x1i * y1r - x1r * y1i;
+                tp1_0 += x1r * x1r + x1i * x1i;
+                tp1_1 += y1r * y1r + y1i * y1i;
+                ts1r += x1r; ts1i += x1i;
+            }
+            float qac0 = tp0_0 - (ts0r * ts0r + ts0i * ts0i) * (1.0f / 16.0f);
+            float qac1 = tp1_0 - (ts1r * ts1r + ts1i * ts1i) * (1.0f / 16.0f);
+            if (qac0 < 1e-4f || qac0 < 1e-4f * tp0_0) { t0r = t0i = tp0_0 = tp0_1 = 0.0f; }
+            if (qac1 < 1e-4f || qac1 < 1e-4f * tp1_0) { t1r = t1i = tp1_0 = tp1_1 = 0.0f; }
+
+            float tcr = t0r + t1r, tci = t0i + t1i;
+            float tcp0 = tp0_0 + tp1_0, tcp1 = tp0_1 + tp1_1;
+            float sm_c = (tcp0 * tcp1 > 1e-6f) ? ((tcr * tcr + tci * tci) / (tcp0 * tcp1)) : 0.0f;
+            float sm_0 = (tp0_0 * tp0_1 > 1e-6f) ? ((t0r * t0r + t0i * t0i) / (tp0_0 * tp0_1)) : 0.0f;
+            float sm_1 = (tp1_0 * tp1_1 > 1e-6f) ? ((t1r * t1r + t1i * t1i) / (tp1_0 * tp1_1)) : 0.0f;
+            if (fmaxf(sm_c, fmaxf(sm_0, sm_1)) >= 0.50f) {
+                hits_joint++;
+                sum_ccr += tcr;
+                sum_cci += tci;
+            }
+            if (sm_0 >= 0.50f) { hits0++; sum_c0r += t0r; sum_c0i += t0i; }
+            if (sm_1 >= 0.50f) { hits1++; sum_c1r += t1r; sum_c1i += t1i; }
+        }
+        if (hits_joint < 3) {
+            pos += 16u;
+            continue;
+        }
+
+        float cfo_cc = -atan2f(sum_cci, sum_ccr) / 16.0f;
+        float cfo_c0 = (hits0 >= 2) ? (-atan2f(sum_c0i, sum_c0r) / 16.0f) : cfo_cc;
+        float cfo_c1 = (hits1 >= 2) ? (-atan2f(sum_c1i, sum_c1r) / 16.0f) : cfo_cc;
+
+        /* 2. Joint L-LTF timing search: max(score0, score1, combined) */
+        size_t s_begin = pos + 48u;
+        size_t s_end   = pos + 240u;
+        if (s_end + 128u >= n) break;
+
+        float best_score = 0.0f;
+        size_t best_idx = 0;
+        for (size_t idx = s_begin; idx < s_end; idx++) {
+            float sc = 0.0f;
+            ltf_correlate_2rx(sr0, si0, sr1, si1, idx, cfo_c0, cfo_c1, &sc, NULL, NULL);
+            if (sc > best_score) {
+                best_score = sc;
+                best_idx = idx;
+            }
+        }
+        if (best_score < 0.40f) {
+            pos += 32u;
+            continue;
+        }
+
+        size_t ltf1 = best_idx;
+        if (best_idx >= 64u) {
+            float sc_prev = 0.0f, sc_next = 0.0f;
+            ltf_correlate_2rx(sr0, si0, sr1, si1, best_idx - 64u, cfo_c0, cfo_c1, &sc_prev, NULL, NULL);
+            if (best_idx + 128u < n) {
+                ltf_correlate_2rx(sr0, si0, sr1, si1, best_idx + 64u, cfo_c0, cfo_c1, &sc_next, NULL, NULL);
+            }
+            if (sc_prev > sc_next && sc_prev > 0.25f) {
+                ltf1 = best_idx - 64u;
+            }
+        }
+        size_t ltf2 = ltf1 + 64u;
+        size_t sig_start = ltf1 + 128u;
+        if (sig_start + 80u > n) break;
+
+        /* 3. Per-chain fine CFO, power, and DC-rail / dead-chain inspection */
+        float fc0_r = 0.0f, fc0_i = 0.0f, ltf_pwr0 = 0.0f;
+        float fc1_r = 0.0f, fc1_i = 0.0f, ltf_pwr1 = 0.0f;
+        float m0_r = 0.0f, m0_i = 0.0f, m1_r = 0.0f, m1_i = 0.0f;
+        for (int k = 0; k < 64; k++) {
+            float a1_0 = cfo_c0 * (float)k, a2_0 = cfo_c0 * (float)(k + 64);
+            float c1_0 = cosf(a1_0), s1_0 = sinf(a1_0), c2_0 = cosf(a2_0), s2_0 = sinf(a2_0);
+            float r1_0 = sr0[ltf1 + (size_t)k] * c1_0 + si0[ltf1 + (size_t)k] * s1_0;
+            float i1_0 = si0[ltf1 + (size_t)k] * c1_0 - sr0[ltf1 + (size_t)k] * s1_0;
+            float r2_0 = sr0[ltf2 + (size_t)k] * c2_0 + si0[ltf2 + (size_t)k] * s2_0;
+            float i2_0 = si0[ltf2 + (size_t)k] * c2_0 - sr0[ltf2 + (size_t)k] * s2_0;
+            fc0_r += r1_0 * r2_0 + i1_0 * i2_0;
+            fc0_i += r1_0 * i2_0 - i1_0 * r2_0;
+            ltf_pwr0 += r1_0 * r1_0 + i1_0 * i1_0 + r2_0 * r2_0 + i2_0 * i2_0;
+            m0_r += sr0[ltf1 + (size_t)k] + sr0[ltf2 + (size_t)k];
+            m0_i += si0[ltf1 + (size_t)k] + si0[ltf2 + (size_t)k];
+
+            float a1_1 = cfo_c1 * (float)k, a2_1 = cfo_c1 * (float)(k + 64);
+            float c1_1 = cosf(a1_1), s1_1 = sinf(a1_1), c2_1 = cosf(a2_1), s2_1 = sinf(a2_1);
+            float r1_1 = sr1[ltf1 + (size_t)k] * c1_1 + si1[ltf1 + (size_t)k] * s1_1;
+            float i1_1 = si1[ltf1 + (size_t)k] * c1_1 - sr1[ltf1 + (size_t)k] * s1_1;
+            float r2_1 = sr1[ltf2 + (size_t)k] * c2_1 + si1[ltf2 + (size_t)k] * s2_1;
+            float i2_1 = si1[ltf2 + (size_t)k] * c2_1 - sr1[ltf2 + (size_t)k] * s2_1;
+            fc1_r += r1_1 * r2_1 + i1_1 * i2_1;
+            fc1_i += r1_1 * i2_1 - i1_1 * r2_1;
+            ltf_pwr1 += r1_1 * r1_1 + i1_1 * i1_1 + r2_1 * r2_1 + i2_1 * i2_1;
+            m1_r += sr1[ltf1 + (size_t)k] + sr1[ltf2 + (size_t)k];
+            m1_i += si1[ltf1 + (size_t)k] + si1[ltf2 + (size_t)k];
+        }
+        float cfo0 = cfo_c0 + atan2f(fc0_i, fc0_r) / 64.0f;
+        float cfo1 = cfo_c1 + atan2f(fc1_i, fc1_r) / 64.0f;
+        float mean_pwr0 = ltf_pwr0 / 128.0f;
+        float mean_pwr1 = ltf_pwr1 / 128.0f;
+        m0_r /= 128.0f; m0_i /= 128.0f;
+        m1_r /= 128.0f; m1_i /= 128.0f;
+        float ac_var0 = mean_pwr0 - (m0_r * m0_r + m0_i * m0_i);
+        float ac_var1 = mean_pwr1 - (m1_r * m1_r + m1_i * m1_i);
+
+        float ltf_s0 = 0.0f, ltf_s1 = 0.0f, ltf_sc = 0.0f;
+        ltf_correlate_2rx(sr0, si0, sr1, si1, ltf1, cfo0, cfo1, &ltf_sc, &ltf_s0, &ltf_s1);
+
+        /* 4. Per-chain H_c[k] and frequency-domain noise variance sigma_f^2 (excluding DC bin 0) */
+        const size_t backoff = (ltf1 >= 2u) ? 2u : 0u;
+        const size_t cp_off = 16u - backoff;
+        float f1_0r[64], f1_0i[64], f2_0r[64], f2_0i[64];
+        float f1_1r[64], f1_1i[64], f2_1r[64], f2_1i[64];
+        for (int k = 0; k < 64; k++) {
+            size_t i1 = ltf1 - backoff + (size_t)k;
+            size_t i2 = ltf2 - backoff + (size_t)k;
+            float d1 = (float)(i1 - (ltf1 - backoff));
+            float d2 = (float)(i2 - (ltf1 - backoff));
+
+            float a1_0 = cfo0 * d1, a2_0 = cfo0 * d2;
+            float c1_0 = cosf(a1_0), s1_0 = sinf(a1_0), c2_0 = cosf(a2_0), s2_0 = sinf(a2_0);
+            f1_0r[k] = sr0[i1] * c1_0 + si0[i1] * s1_0;
+            f1_0i[k] = si0[i1] * c1_0 - sr0[i1] * s1_0;
+            f2_0r[k] = sr0[i2] * c2_0 + si0[i2] * s2_0;
+            f2_0i[k] = si0[i2] * c2_0 - sr0[i2] * s2_0;
+
+            float a1_1 = cfo1 * d1, a2_1 = cfo1 * d2;
+            float c1_1 = cosf(a1_1), s1_1 = sinf(a1_1), c2_1 = cosf(a2_1), s2_1 = sinf(a2_1);
+            f1_1r[k] = sr1[i1] * c1_1 + si1[i1] * s1_1;
+            f1_1i[k] = si1[i1] * c1_1 - sr1[i1] * s1_1;
+            f2_1r[k] = sr1[i2] * c2_1 + si1[i2] * s2_1;
+            f2_1i[k] = si1[i2] * c2_1 - sr1[i2] * s2_1;
+        }
+        fft64_fwd(f1_0r, f1_0i); fft64_fwd(f2_0r, f2_0i);
+        fft64_fwd(f1_1r, f1_1i); fft64_fwd(f2_1r, f2_1i);
+
+        float H0_r[64], H0_i[64], H1_r[64], H1_i[64];
+        memset(H0_r, 0, sizeof(H0_r)); memset(H0_i, 0, sizeof(H0_i));
+        memset(H1_r, 0, sizeof(H1_r)); memset(H1_i, 0, sizeof(H1_i));
+        float sum_p0 = 0.0f, sum_n0 = 0.0f;
+        float sum_p1 = 0.0f, sum_n1 = 0.0f;
+
+        for (int k = -26; k <= 26; k++) {
+            if (k == 0) continue;
+            int bin = (k < 0) ? (64 + k) : k;
+            float ltf_sym = (float)kLtfFreq[k + 26];
+
+            float h0r = 0.5f * (f1_0r[bin] + f2_0r[bin]) * ltf_sym;
+            float h0i = 0.5f * (f1_0i[bin] + f2_0i[bin]) * ltf_sym;
+            float d0r = f1_0r[bin] - f2_0r[bin];
+            float d0i = f1_0i[bin] - f2_0i[bin];
+            H0_r[bin] = h0r; H0_i[bin] = h0i;
+            sum_p0 += h0r * h0r + h0i * h0i;
+            sum_n0 += d0r * d0r + d0i * d0i;
+
+            float h1r = 0.5f * (f1_1r[bin] + f2_1r[bin]) * ltf_sym;
+            float h1i = 0.5f * (f1_1i[bin] + f2_1i[bin]) * ltf_sym;
+            float d1r = f1_1r[bin] - f2_1r[bin];
+            float d1i = f1_1i[bin] - f2_1i[bin];
+            H1_r[bin] = h1r; H1_i[bin] = h1i;
+            sum_p1 += h1r * h1r + h1i * h1i;
+            sum_n1 += d1r * d1r + d1i * d1i;
+        }
+
+        float P_f0 = sum_p0 / 52.0f;
+        float P_f1 = sum_p1 / 52.0f;
+        float s2_raw0 = sum_n0 / 104.0f; /* Var(F1 - F2) = 2 * sigma_f^2 */
+        float s2_raw1 = sum_n1 / 104.0f;
+        float s2_floor = 1e-6f * fmaxf(P_f0, P_f1) + 1e-12f;
+        float sigma2_0 = (s2_raw0 > s2_floor) ? s2_raw0 : s2_floor;
+        float sigma2_1 = (s2_raw1 > s2_floor) ? s2_raw1 : s2_floor;
+
+        float sig0 = P_f0 - 0.5f * s2_raw0;
+        float sig1 = P_f1 - 0.5f * s2_raw1;
+        float snr0 = (sig0 > 0.0f) ? (sig0 / sigma2_0) : 0.0f;
+        float snr1 = (sig1 > 0.0f) ? (sig1 / sigma2_1) : 0.0f;
+
+        /* 5. Automatic single-chain fallback checks:
+         *    dead / no-antenna / SNR < 0.5 / DC-rail / CFO divergence */
+        int ok0 = isfinite(P_f0) && isfinite(sigma2_0) && (mean_pwr0 > 1e-6f) &&
+                  (ac_var0 > 1e-6f) && (P_f0 > 1e-10f) && (snr0 >= 0.5f);
+        int ok1 = isfinite(P_f1) && isfinite(sigma2_1) && (mean_pwr1 > 1e-6f) &&
+                  (ac_var1 > 1e-6f) && (P_f1 > 1e-10f) && (snr1 >= 0.5f);
+
+        if (!ok0 && !ok1) {
+            /* If both borderline SNR < 0.5, still attempt whichever chain is alive with higher score */
+            int alive0 = isfinite(P_f0) && (mean_pwr0 > 1e-6f) && (ac_var0 > 1e-6f) && (P_f0 > 1e-10f);
+            int alive1 = isfinite(P_f1) && (mean_pwr1 > 1e-6f) && (ac_var1 > 1e-6f) && (P_f1 > 1e-10f);
+            if (!alive0 && !alive1) {
+                pos += 32u;
+                continue;
+            }
+            if (alive0 && (!alive1 || (ltf_s0 >= ltf_s1))) ok0 = 1;
+            else ok1 = 1;
+        }
+
+        if (ok0 && ok1 && fabsf(cfo0 - cfo1) > 0.0025f) {
+            /* CFO divergence between chains: fall back to the stronger/cleaner chain */
+            float q0 = ltf_s0 * (1.0f + fminf(snr0, 100.0f));
+            float q1 = ltf_s1 * (1.0f + fminf(snr1, 100.0f));
+            if (q0 >= q1) ok1 = 0;
+            else          ok0 = 0;
+        }
+
+        float cfo = ok0 && ok1
+            ? ((snr0 * cfo0 + snr1 * cfo1) / fmaxf(snr0 + snr1, 1e-6f))
+            : (ok0 ? cfo0 : cfo1);
+
+        float mean_pwr = (ok0 && ok1) ? (0.5f * (mean_pwr0 + mean_pwr1))
+                                      : (ok0 ? mean_pwr0 : mean_pwr1);
+        float rssi_f = 10.0f * log10f(mean_pwr > 1e-6f ? mean_pwr : 1e-6f) + cal_db;
+        if (rssi_f < -127.0f) rssi_f = -127.0f;
+        if (rssi_f > 0.0f) rssi_f = 0.0f;
+
+        /* 6. Noise-weighted MRC combining weights W_c[k] and per-subcarrier post-MRC CSI D[k] */
+        float W0_r[64], W0_i[64], W1_r[64], W1_i[64], D_bin[64];
+        memset(W0_r, 0, sizeof(W0_r)); memset(W0_i, 0, sizeof(W0_i));
+        memset(W1_r, 0, sizeof(W1_r)); memset(W1_i, 0, sizeof(W1_i));
+        memset(D_bin, 0, sizeof(D_bin));
+
+        float inv_s2_0 = ok0 ? (1.0f / sigma2_0) : 0.0f;
+        float inv_s2_1 = ok1 ? (1.0f / sigma2_1) : 0.0f;
+        for (int k = -26; k <= 26; k++) {
+            if (k == 0) continue;
+            int bin = (k < 0) ? (64 + k) : k;
+            float d0 = ok0 ? ((H0_r[bin] * H0_r[bin] + H0_i[bin] * H0_i[bin]) * inv_s2_0) : 0.0f;
+            float d1 = ok1 ? ((H1_r[bin] * H1_r[bin] + H1_i[bin] * H1_i[bin]) * inv_s2_1) : 0.0f;
+            float Dk = d0 + d1;
+            D_bin[bin] = Dk;
+            if (Dk > 1e-24f) {
+                float invD = 1.0f / Dk;
+                if (ok0) {
+                    W0_r[bin] =  H0_r[bin] * inv_s2_0 * invD;
+                    W0_i[bin] = -H0_i[bin] * inv_s2_0 * invD;
                 }
-            } else if (ri->code_num == 2 && ri->code_den == 3) {
-                /* 3 coded bits -> [c0, c1, c2, 0.0] */
-                for (int k = 0; k < ri->n_cbps && dep_n + 2u < MAX_CODED_BITS; k++) {
-                    ctx->llr_depunc[dep_n++] = deint_llr[k];
-                    punc_phase++;
-                    if (punc_phase == 3u) {
-                        ctx->llr_depunc[dep_n++] = 0.0f;
-                        punc_phase = 0u;
-                    }
-                }
-            } else {
-                /* Rate 3/4: 4 coded bits -> [c0, c1, c2, 0.0, 0.0, c3] */
-                for (int k = 0; k < ri->n_cbps && dep_n + 3u < MAX_CODED_BITS; k++) {
-                    if (punc_phase == 3u) {
-                        ctx->llr_depunc[dep_n++] = 0.0f;
-                        ctx->llr_depunc[dep_n++] = 0.0f;
-                        ctx->llr_depunc[dep_n++] = deint_llr[k];
-                        punc_phase = 0u;
-                    } else {
-                        ctx->llr_depunc[dep_n++] = deint_llr[k];
-                        punc_phase++;
-                    }
+                if (ok1) {
+                    W1_r[bin] =  H1_r[bin] * inv_s2_1 * invD;
+                    W1_i[bin] = -H1_i[bin] * inv_s2_1 * invD;
                 }
             }
         }
 
-        int n_dec_bits = (int)(dep_n / 2u);
-        if (n_dec_bits < (int)total_data_bits || n_dec_bits > MAX_DATA_BITS) {
-            pos = ltf1 + 64u;
-            continue;
-        }
-        viterbi_decode(ctx, ctx->llr_depunc, n_dec_bits, 0, ctx->dec_bits);
-
-        /* Descramble using IEEE 802.11 S(x) = x^7 + x^4 + 1.
-         * First 7 bits of SERVICE are 0 before scrambling, so dec_bits[0..6] are the
-         * first 7 scrambler output bits. Reconstruct the LFSR state after bit 6. */
-        uint32_t sc = 0;
-        for (int b = 0; b < 7; b++) {
-            sc = (sc << 1) | (ctx->dec_bits[b] & 1u);
-        }
-        /* Advance through remaining 9 bits of SERVICE (bits 7..15) */
-        uint16_t service_rest = 0;
-        for (int b = 7; b < 16; b++) {
-            uint32_t fb = ((sc >> 6) ^ (sc >> 3)) & 1u;
-            sc = ((sc << 1) | fb) & 0x7fu;
-            service_rest |= (uint16_t)(((ctx->dec_bits[b] ^ fb) & 1u) << (b - 7));
-        }
-        if (service_rest != 0u) {
-            /* All 16 SERVICE bits are 0 in IEEE 802.11a/g */
-            pos = ltf1 + 64u;
-            continue;
+        float D_sum = 0.0f;
+        for (int k = 0; k < 48; k++) D_sum += D_bin[kDataBins[k]];
+        float D_mean = D_sum / 48.0f;
+        float g_csi[48];
+        for (int k = 0; k < 48; k++) {
+            float g = (D_mean > 1e-24f) ? (D_bin[kDataBins[k]] / D_mean) : 1.0f;
+            if (g > 8.0f) g = 8.0f;
+            g_csi[k] = g;
         }
 
-        for (uint16_t bi = 0; bi < psdu_len; bi++) {
-            uint8_t byte_val = 0;
-            for (int bit = 0; bit < 8; bit++) {
-                uint32_t fb = ((sc >> 6) ^ (sc >> 3)) & 1u;
-                sc = ((sc << 1) | fb) & 0x7fu;
-                uint8_t dbit = (uint8_t)((ctx->dec_bits[16u + (size_t)bi * 8u + (size_t)bit] ^ fb) & 1u);
-                byte_val |= (uint8_t)(dbit << bit);
+        /* 7. Decode L-SIG with MRC + pilot CPE correction + CSI weighting */
+        float s0_r[64], s0_i[64], s1_r[64], s1_i[64];
+        for (int k = 0; k < 64; k++) {
+            size_t sidx = sig_start + cp_off + (size_t)k;
+            float a = cfo * (float)(sidx - (ltf1 - backoff));
+            float cs = cosf(a), sn = sinf(a);
+            if (ok0) {
+                s0_r[k] = sr0[sidx] * cs + si0[sidx] * sn;
+                s0_i[k] = si0[sidx] * cs - sr0[sidx] * sn;
             }
-            ctx->mpdu_buf[bi] = byte_val;
+            if (ok1) {
+                s1_r[k] = sr1[sidx] * cs + si1[sidx] * sn;
+                s1_i[k] = si1[sidx] * cs - sr1[sidx] * sn;
+            }
+        }
+        if (ok0) fft64_fwd(s0_r, s0_i);
+        if (ok1) fft64_fwd(s1_r, s1_i);
+
+        float pe_r = 0.0f, pe_i = 0.0f;
+        for (int p = 0; p < 4; p++) {
+            int bin = kPilotBins[p];
+            float zr = 0.0f, zi = 0.0f;
+            if (ok0) {
+                zr += s0_r[bin] * W0_r[bin] - s0_i[bin] * W0_i[bin];
+                zi += s0_r[bin] * W0_i[bin] + s0_i[bin] * W0_r[bin];
+            }
+            if (ok1) {
+                zr += s1_r[bin] * W1_r[bin] - s1_i[bin] * W1_i[bin];
+                zi += s1_r[bin] * W1_i[bin] + s1_i[bin] * W1_r[bin];
+            }
+            float wt = D_bin[bin] * kPilotBase[p] * (float)kPilotPol[0];
+            pe_r += zr * wt;
+            pe_i += zi * wt;
+        }
+        float cpe = atan2f(pe_i, pe_r);
+        float cpe_c = cosf(cpe), cpe_s = sinf(cpe);
+
+        float eq_r[48], eq_i[48], raw_llr[288], deint_llr[288];
+        for (int k = 0; k < 48; k++) {
+            int bin = kDataBins[k];
+            float zr = 0.0f, zi = 0.0f;
+            if (ok0) {
+                zr += s0_r[bin] * W0_r[bin] - s0_i[bin] * W0_i[bin];
+                zi += s0_r[bin] * W0_i[bin] + s0_i[bin] * W0_r[bin];
+            }
+            if (ok1) {
+                zr += s1_r[bin] * W1_r[bin] - s1_i[bin] * W1_i[bin];
+                zi += s1_r[bin] * W1_i[bin] + s1_i[bin] * W1_r[bin];
+            }
+            eq_r[k] = zr * cpe_c + zi * cpe_s;
+            eq_i[k] = zi * cpe_c - zr * cpe_s;
+        }
+        demap_symbol(eq_r, eq_i, 1, raw_llr);
+        for (int k = 0; k < 48; k++) raw_llr[k] *= g_csi[k];
+        for (int k = 0; k < 48; k++) deint_llr[k] = raw_llr[g_deint48[k]];
+
+        uint8_t sig_bits[24];
+        viterbi_decode(ctx, deint_llr, 24, 1, sig_bits);
+
+        uint8_t rcode = (uint8_t)((sig_bits[0] << 3) | (sig_bits[1] << 2) | (sig_bits[2] << 1) | sig_bits[3]);
+        uint8_t rsv = sig_bits[4];
+        uint16_t psdu_len = 0;
+        for (int b = 0; b < 12; b++) psdu_len |= (uint16_t)(sig_bits[5 + b] << b);
+        uint8_t par = 0;
+        for (int b = 0; b < 18; b++) par ^= sig_bits[b];
+        uint8_t tail = 0;
+        for (int b = 18; b < 24; b++) tail |= sig_bits[b];
+
+        const rate_info_t *ri = lookup_rate(rcode);
+        if (!ri || rsv != 0 || par != 0 || tail != 0 || psdu_len < 14u || psdu_len > WC_OFDM_MAX_MPDU) {
+            pos += 32u;
+            continue;
         }
 
-        /* Verify 32-bit IEEE 802.11 FCS CRC-32 */
-        uint32_t calc_crc = wc_ofdm_crc32(ctx->mpdu_buf, (size_t)psdu_len - 4u);
-        uint32_t pkt_crc = (uint32_t)ctx->mpdu_buf[psdu_len - 4u]
-                         | ((uint32_t)ctx->mpdu_buf[psdu_len - 3u] << 8)
-                         | ((uint32_t)ctx->mpdu_buf[psdu_len - 2u] << 16)
-                         | ((uint32_t)ctx->mpdu_buf[psdu_len - 1u] << 24);
-        if (calc_crc == pkt_crc) {
-            wc_ofdm_frame_t frame;
-            frame.ts_us = start_ts_us + (uint64_t)(ltf1 / 20u); /* 20 samples = 1 us */
-            frame.channel_mhz = ch_mhz;
-            frame.rate_500kbps = ri->rate_500kbps;
-            frame.rssi_dbm = (int8_t)lrintf(rssi_f);
-            frame.mpdu_len = psdu_len;
-            frame.mpdu = ctx->mpdu_buf;
-            if (cb) cb(&frame, user);
+        uint32_t total_data_bits = 16u + 8u * (uint32_t)psdu_len + 6u;
+        uint32_t n_sym = (total_data_bits + ri->n_dbps - 1u) / ri->n_dbps;
+        size_t data_start = sig_start + 80u;
+        size_t pkt_end = data_start + (size_t)n_sym * 80u;
+        if (pkt_end > n) {
+            pos = ltf1 + 64u;
+            continue;
+        }
+
+        const uint16_t *deint_map =
+            (ri->n_cbps == 48)  ? g_deint48  :
+            (ri->n_cbps == 96)  ? g_deint96  :
+            (ri->n_cbps == 192) ? g_deint192 : g_deint288;
+
+        /* 8. Demap, CSI-scale, deinterleave, and depuncture all n_sym data symbols */
+        float dc_f = cosf(cfo), ds_f = sinf(cfo);
+        size_t dep_n = 0;
+        uint32_t punc_phase = 0;
+        for (uint32_t s = 0; s < n_sym; s++) {
+            size_t s_base = data_start + (size_t)s * 80u;
+            float a0 = cfo * (float)((s_base + cp_off) - (ltf1 - backoff));
+            float cs = cosf(a0), sn = sinf(a0);
+            for (int k = 0; k < 64; k++) {
+                size_t sidx = s_base + cp_off + (size_t)k;
+                if (ok0) {
+                    s0_r[k] = sr0[sidx] * cs + si0[sidx] * sn;
+                    s0_i[k] = si0[sidx] * cs - sr0[sidx] * sn;
+                }
+                if (ok1) {
+                    s1_r[k] = sr1[sidx] * cs + si1[sidx] * sn;
+                    s1_i[k] = si1[sidx] * cs - sr1[sidx] * sn;
+                }
+                float ncs = cs * dc_f - sn * ds_f;
+                sn = sn * dc_f + cs * ds_f;
+                cs = ncs;
+            }
+            if (ok0) fft64_fwd(s0_r, s0_i);
+            if (ok1) fft64_fwd(s1_r, s1_i);
+
+            /* Post-MRC pilot CPE + SFO tracking */
+            float pol = (float)kPilotPol[(s + 1u) % 127u];
+            float pneg_r = 0.0f, pneg_i = 0.0f, ppos_r = 0.0f, ppos_i = 0.0f;
+            for (int p = 0; p < 4; p++) {
+                int bin = kPilotBins[p];
+                float zr = 0.0f, zi = 0.0f;
+                if (ok0) {
+                    zr += s0_r[bin] * W0_r[bin] - s0_i[bin] * W0_i[bin];
+                    zi += s0_r[bin] * W0_i[bin] + s0_i[bin] * W0_r[bin];
+                }
+                if (ok1) {
+                    zr += s1_r[bin] * W1_r[bin] - s1_i[bin] * W1_i[bin];
+                    zi += s1_r[bin] * W1_i[bin] + s1_i[bin] * W1_r[bin];
+                }
+                float wt = D_bin[bin] * kPilotBase[p] * pol;
+                if (p < 2) { pneg_r += zr * wt; pneg_i += zi * wt; }
+                else       { ppos_r += zr * wt; ppos_i += zi * wt; }
+            }
+            cpe = atan2f(pneg_i + ppos_i, pneg_r + ppos_r);
+            float cr_r = ppos_r * pneg_r + ppos_i * pneg_i;
+            float cr_i = ppos_i * pneg_r - ppos_r * pneg_i;
+            float slope = atan2f(cr_i, cr_r) / 28.0f;
+
+            for (int k = 0; k < 48; k++) {
+                int bin = kDataBins[k];
+                int sc_idx = (bin >= 32) ? (bin - 64) : bin;
+                float phi = cpe + slope * (float)sc_idx;
+                float pc = cosf(phi), ps = sinf(phi);
+                float zr = 0.0f, zi = 0.0f;
+                if (ok0) {
+                    zr += s0_r[bin] * W0_r[bin] - s0_i[bin] * W0_i[bin];
+                    zi += s0_r[bin] * W0_i[bin] + s0_i[bin] * W0_r[bin];
+                }
+                if (ok1) {
+                    zr += s1_r[bin] * W1_r[bin] - s1_i[bin] * W1_i[bin];
+                    zi += s1_r[bin] * W1_i[bin] + s1_i[bin] * W1_r[bin];
+                }
+                eq_r[k] = zr * pc + zi * ps;
+                eq_i[k] = zi * pc - zr * ps;
+            }
+            demap_symbol(eq_r, eq_i, ri->n_bpsc, raw_llr);
+            for (int k = 0; k < 48; k++) {
+                float g = g_csi[k];
+                for (int b = 0; b < ri->n_bpsc; b++) {
+                    raw_llr[k * ri->n_bpsc + b] *= g;
+                }
+            }
+            for (int k = 0; k < ri->n_cbps; k++) deint_llr[k] = raw_llr[deint_map[k]];
+
+            depunc_symbol_llrs(ctx, deint_llr, ri, &dep_n, &punc_phase);
+        }
+
+        if (decode_and_emit_mpdu(ctx, dep_n, total_data_bits, psdu_len, ri,
+                                 start_ts_us, ltf1, ch_mhz, rssi_f, cb, user)) {
             decoded_frames++;
             pos = pkt_end;
         } else {
@@ -1374,19 +2003,7 @@ size_t wc_ofdm_process_dense14(wc_ofdm_ctx_t *ctx,
                                uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
                                wc_ofdm_frame_cb cb, void *user) {
     if (!ctx || !words || n_samp < 400u) return 0;
-    if (n_samp > ctx->max_in_len) {
-        size_t cap = n_samp + 1024;
-        float *nr = (float *)realloc(ctx->in_r, cap * sizeof(float));
-        float *ni = (float *)realloc(ctx->in_i, cap * sizeof(float));
-        if (!nr || !ni) {
-            if (nr) ctx->in_r = nr;
-            if (ni) ctx->in_i = ni;
-            return 0;
-        }
-        ctx->in_r = nr;
-        ctx->in_i = ni;
-        ctx->max_in_len = cap;
-    }
+    if (ensure_pair_cap(&ctx->in_r, &ctx->in_i, &ctx->max_in_len, n_samp) < 0) return 0;
     float q_sign = invert_q ? -1.0f : 1.0f;
     for (size_t k = 0; k < n_samp; k++) {
         uint32_t w = words[k];
@@ -1399,6 +2016,340 @@ size_t wc_ofdm_process_dense14(wc_ofdm_ctx_t *ctx,
     }
     return wc_ofdm_process_cf32(ctx, ctx->in_r, ctx->in_i, n_samp,
                                 start_ts_us, center_mhz, cal_db, cb, user);
+}
+
+/* ---- Dual-chain 2.4 GHz DSSS duplicate suppression (+-4 us matching mpdu_len & crc32) ---- */
+#define DSSS_DEDUP_CAP 256u
+
+typedef struct {
+    uint64_t ts_us;
+    uint16_t mpdu_len;
+    uint32_t crc32;
+} dsss_seen_t;
+
+typedef struct {
+    wc_ofdm_frame_cb cb;
+    void *user;
+    dsss_seen_t seen[DSSS_DEDUP_CAP];
+    size_t n_seen;
+    size_t emitted;
+} dsss_dedup_ctx_t;
+
+static uint32_t extract_frame_fcs32(const wc_ofdm_frame_t *frame) {
+    if (!frame || !frame->mpdu || frame->mpdu_len < 4u) return 0u;
+    size_t o = (size_t)frame->mpdu_len - 4u;
+    return (uint32_t)frame->mpdu[o]
+         | ((uint32_t)frame->mpdu[o + 1u] << 8)
+         | ((uint32_t)frame->mpdu[o + 2u] << 16)
+         | ((uint32_t)frame->mpdu[o + 3u] << 24);
+}
+
+static void on_dsss_chain0(const wc_ofdm_frame_t *frame, void *user) {
+    dsss_dedup_ctx_t *dc = (dsss_dedup_ctx_t *)user;
+    size_t slot = dc->n_seen % DSSS_DEDUP_CAP;
+    dc->seen[slot].ts_us = frame->ts_us;
+    dc->seen[slot].mpdu_len = frame->mpdu_len;
+    dc->seen[slot].crc32 = extract_frame_fcs32(frame);
+    dc->n_seen++;
+    dc->emitted++;
+    if (dc->cb) dc->cb(frame, dc->user);
+}
+
+static void on_dsss_chain1(const wc_ofdm_frame_t *frame, void *user) {
+    dsss_dedup_ctx_t *dc = (dsss_dedup_ctx_t *)user;
+    uint32_t fcs = extract_frame_fcs32(frame);
+    size_t lim = (dc->n_seen < DSSS_DEDUP_CAP) ? dc->n_seen : DSSS_DEDUP_CAP;
+    for (size_t i = 0; i < lim; i++) {
+        uint64_t t0 = dc->seen[i].ts_us;
+        uint64_t dt = (frame->ts_us >= t0) ? (frame->ts_us - t0) : (t0 - frame->ts_us);
+        if (dt <= 4ULL && dc->seen[i].mpdu_len == frame->mpdu_len && dc->seen[i].crc32 == fcs) {
+            return;
+        }
+    }
+    dc->emitted++;
+    if (dc->cb) dc->cb(frame, dc->user);
+}
+
+static size_t demod_dsss_20m_2rx(wc_ofdm_ctx_t *ctx,
+                                 const float *sr0, const float *si0,
+                                 const float *sr1, const float *si1, size_t n,
+                                 uint64_t start_ts_us, uint16_t ch_mhz, float cal_db,
+                                 wc_ofdm_frame_cb cb, void *user) {
+    dsss_dedup_ctx_t dctx;
+    dctx.cb = cb;
+    dctx.user = user;
+    dctx.n_seen = 0;
+    dctx.emitted = 0;
+    demod_dsss_20m(ctx, sr0, si0, n, start_ts_us, ch_mhz, cal_db, on_dsss_chain0, &dctx);
+    demod_dsss_20m(ctx, sr1, si1, n, start_ts_us, ch_mhz, cal_db, on_dsss_chain1, &dctx);
+    return dctx.emitted;
+}
+
+/* Shared-coefficient lockstep 2-chain polyphase channelizer for a single 5 MHz pass */
+static void pfb_channelize_2rx(wc_ofdm_ctx_t *ctx,
+                               const float *src0_r, const float *src0_i,
+                               const float *src1_r, const float *src1_i,
+                               size_t n_blocks, uint32_t Meff, uint32_t step,
+                               const float (*use_pfb)[PFB_TAPS_PER_BRANCH],
+                               const float *use_shr, const float *use_shi) {
+    uint32_t shift_mask = (4u * Meff) - 1u;
+    float dl0_r[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
+    float dl0_i[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
+    float dl1_r[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
+    float dl1_i[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
+    memset(dl0_r, 0, sizeof(dl0_r)); memset(dl0_i, 0, sizeof(dl0_i));
+    memset(dl1_r, 0, sizeof(dl1_r)); memset(dl1_i, 0, sizeof(dl1_i));
+
+    float fft0_r[MAX_CHANNELS], fft0_i[MAX_CHANNELS];
+    float fft1_r[MAX_CHANNELS], fft1_i[MAX_CHANNELS];
+    uint32_t shift_idx = 0u;
+
+    for (size_t blk = 0; blk < n_blocks; blk++) {
+        size_t base = blk * Meff;
+        for (uint32_t p = 0; p < Meff; p++) {
+            float sr = use_shr[shift_idx];
+            float si = use_shi[shift_idx];
+            shift_idx = (shift_idx + step) & shift_mask;
+
+            float x0r = src0_r[base + p], x0i = src0_i[base + p];
+            float m0r = x0r * sr - x0i * si;
+            float m0i = x0r * si + x0i * sr;
+
+            float x1r = src1_r[base + p], x1i = src1_i[base + p];
+            float m1r = x1r * sr - x1i * si;
+            float m1i = x1r * si + x1i * sr;
+
+            for (int t = PFB_TAPS_PER_BRANCH - 1; t > 0; t--) {
+                dl0_r[p][t] = dl0_r[p][t - 1];
+                dl0_i[p][t] = dl0_i[p][t - 1];
+                dl1_r[p][t] = dl1_r[p][t - 1];
+                dl1_i[p][t] = dl1_i[p][t - 1];
+            }
+            dl0_r[p][0] = m0r; dl0_i[p][0] = m0i;
+            dl1_r[p][0] = m1r; dl1_i[p][0] = m1i;
+
+            const float *hp = use_pfb[p];
+            float a0r = 0.0f, a0i = 0.0f, a1r = 0.0f, a1i = 0.0f;
+            for (int t = 0; t < PFB_TAPS_PER_BRANCH; t++) {
+                float h = hp[t];
+                a0r += h * dl0_r[p][t]; a0i += h * dl0_i[p][t];
+                a1r += h * dl1_r[p][t]; a1i += h * dl1_i[p][t];
+            }
+            fft0_r[p] = a0r; fft0_i[p] = a0i;
+            fft1_r[p] = a1r; fft1_i[p] = a1i;
+        }
+        if (Meff == 4u) {
+            float r0 = fft0_r[0], i0 = fft0_i[0], r1 = fft0_r[1], i1 = fft0_i[1];
+            float r2 = fft0_r[2], i2 = fft0_i[2], r3 = fft0_r[3], i3 = fft0_i[3];
+            float sr02 = r0 + r2, si02 = i0 + i2, dr02 = r0 - r2, di02 = i0 - i2;
+            float sr13 = r1 + r3, si13 = i1 + i3, dr13 = r1 - r3, di13 = i1 - i3;
+            ctx->sub_r[0][blk] = sr02 + sr13; ctx->sub_i[0][blk] = si02 + si13;
+            ctx->sub_r[1][blk] = dr02 + di13; ctx->sub_i[1][blk] = di02 - dr13;
+            ctx->sub_r[2][blk] = sr02 - sr13; ctx->sub_i[2][blk] = si02 - si13;
+            ctx->sub_r[3][blk] = dr02 - di13; ctx->sub_i[3][blk] = di02 + dr13;
+
+            r0 = fft1_r[0]; i0 = fft1_i[0]; r1 = fft1_r[1]; i1 = fft1_i[1];
+            r2 = fft1_r[2]; i2 = fft1_i[2]; r3 = fft1_r[3]; i3 = fft1_i[3];
+            sr02 = r0 + r2; si02 = i0 + i2; dr02 = r0 - r2; di02 = i0 - i2;
+            sr13 = r1 + r3; si13 = i1 + i3; dr13 = r1 - r3; di13 = i1 - i3;
+            ctx->sub1_r[0][blk] = sr02 + sr13; ctx->sub1_i[0][blk] = si02 + si13;
+            ctx->sub1_r[1][blk] = dr02 + di13; ctx->sub1_i[1][blk] = di02 - dr13;
+            ctx->sub1_r[2][blk] = sr02 - sr13; ctx->sub1_i[2][blk] = si02 - si13;
+            ctx->sub1_r[3][blk] = dr02 - di13; ctx->sub1_i[3][blk] = di02 + dr13;
+        } else {
+            fft_radix2_small(fft0_r, fft0_i, (int)Meff, 0);
+            fft_radix2_small(fft1_r, fft1_i, (int)Meff, 0);
+            for (uint32_t k = 0; k < Meff; k++) {
+                ctx->sub_r[k][blk] = fft0_r[k];
+                ctx->sub_i[k][blk] = fft0_i[k];
+                ctx->sub1_r[k][blk] = fft1_r[k];
+                ctx->sub1_i[k][blk] = fft1_i[k];
+            }
+        }
+    }
+}
+
+size_t wc_ofdm_process_cf32_2rx(wc_ofdm_ctx_t *ctx,
+                                const float *re0, const float *im0,
+                                const float *re1, const float *im1,
+                                size_t n_samp,
+                                uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
+                                wc_ofdm_frame_cb cb, void *user) {
+    if (!ctx || !re0 || !im0 || n_samp < 400u) return 0;
+    if (!re1 || !im1) {
+        return wc_ofdm_process_cf32(ctx, re0, im0, n_samp, start_ts_us, center_mhz, cal_db, cb, user);
+    }
+
+    uint32_t M = ctx->n_ch;
+    if (M == 1u) {
+        size_t got = demod_channel_20m_2rx(ctx, re0, im0, re1, im1, n_samp,
+                                           start_ts_us, center_mhz, cal_db, cb, user);
+        if (center_mhz >= 2412u && center_mhz <= 2484u) {
+            got += demod_dsss_20m_2rx(ctx, re0, im0, re1, im1, n_samp,
+                                      start_ts_us, center_mhz, cal_db, cb, user);
+        }
+        return got;
+    }
+
+    int is_2g = (center_mhz >= 2400u && center_mhz < 2500u);
+    const float *src0_r = re0, *src0_i = im0;
+    const float *src1_r = re1, *src1_i = im1;
+    size_t src_len = n_samp;
+    uint32_t Meff = M;
+
+    if (is_2g && M > 4u) {
+        uint32_t D = M / 4u;
+        uint32_t Ld = 8u * D;
+        if (n_samp <= Ld) return 0;
+        size_t n_dec = (n_samp - Ld) / D;
+        if (n_dec < 1600u) return 0;
+        if (ensure_pair_cap(&ctx->dec_r, &ctx->dec_i, &ctx->max_dec_len, n_dec) < 0 ||
+            ensure_pair_cap(&ctx->dec1_r, &ctx->dec1_i, &ctx->max_dec1_len, n_dec) < 0) {
+            return 0;
+        }
+        const float *hd = ctx->dec2g_h;
+        for (size_t o = 0; o < n_dec; o++) {
+            size_t base = o * D;
+            float a0r = 0.0f, a0i = 0.0f, a1r = 0.0f, a1i = 0.0f;
+            for (uint32_t l = 0; l < Ld; l++) {
+                float h = hd[l];
+                a0r += re0[base + l] * h; a0i += im0[base + l] * h;
+                a1r += re1[base + l] * h; a1i += im1[base + l] * h;
+            }
+            ctx->dec_r[o] = a0r;  ctx->dec_i[o] = a0i;
+            ctx->dec1_r[o] = a1r; ctx->dec1_i[o] = a1i;
+        }
+        src0_r = ctx->dec_r;  src0_i = ctx->dec_i;
+        src1_r = ctx->dec1_r; src1_i = ctx->dec1_i;
+        src_len = n_dec;
+        Meff = 4u;
+    }
+
+    size_t n_blocks = src_len / Meff;
+    if (n_blocks < 400u) return 0;
+    if (ensure_sub_cap(ctx, n_blocks) < 0 || ensure_sub1_cap(ctx, n_blocks) < 0) return 0;
+
+    static const uint32_t kSteps5G[1] = { 2u };
+    static const uint32_t kSteps2G[4] = { 2u, 3u, 0u, 1u };
+    const uint32_t *steps = is_2g ? kSteps2G : kSteps5G;
+    int n_passes = is_2g ? 4 : 1;
+
+    const float (*use_pfb)[PFB_TAPS_PER_BRANCH] = (Meff == 4u && M > 4u) ? ctx->pfb4_h : ctx->pfb_h;
+    const float *use_shr = (Meff == 4u && M > 4u) ? ctx->shift4_r : ctx->shift_r;
+    const float *use_shi = (Meff == 4u && M > 4u) ? ctx->shift4_i : ctx->shift_i;
+
+    size_t total = 0;
+    for (int pass = 0; pass < n_passes; pass++) {
+        uint32_t step = steps[pass];
+        int32_t offset_mhz = (int32_t)(step * 5u);
+
+        pfb_channelize_2rx(ctx, src0_r, src0_i, src1_r, src1_i,
+                           n_blocks, Meff, step, use_pfb, use_shr, use_shi);
+
+        float ch_max_pwr[MAX_CHANNELS];
+        float global_max_pwr = 0.0f;
+        float min_mean_pwr = 1e30f;
+        for (uint32_t k = 0; k < Meff; k++) {
+            float mp = 0.0f, sum_p = 0.0f;
+            size_t cnt_p = 0;
+            const float *sr0 = ctx->sub_r[k], *si0 = ctx->sub_i[k];
+            const float *sr1 = ctx->sub1_r[k], *si1 = ctx->sub1_i[k];
+            for (size_t b = 0; b + 16u <= n_blocks; b += 16u) {
+                float p0 = 0.5f * (sr0[b] * sr0[b] + si0[b] * si0[b] +
+                                   sr0[b + 8] * sr0[b + 8] + si0[b + 8] * si0[b + 8]);
+                float p1 = 0.5f * (sr1[b] * sr1[b] + si1[b] * si1[b] +
+                                   sr1[b + 8] * sr1[b + 8] + si1[b + 8] * si1[b + 8]);
+                float p = p0 + p1;
+                if (p > mp) mp = p;
+                sum_p += p;
+                cnt_p++;
+            }
+            ch_max_pwr[k] = mp;
+            if (mp > global_max_pwr) global_max_pwr = mp;
+            float mean_p = (cnt_p > 0u) ? (sum_p / (float)cnt_p) : 0.0f;
+            if (mean_p < min_mean_pwr) min_mean_pwr = mean_p;
+        }
+
+        float noise_gate = min_mean_pwr * 3.0f;
+        float dyn_floor = global_max_pwr * 1e-6f;
+        float min_ch_pwr = (noise_gate > dyn_floor) ? noise_gate : dyn_floor;
+
+        for (uint32_t k = 0; k < Meff; k++) {
+            if (ch_max_pwr[k] < min_ch_pwr) continue;
+            int32_t signed_k = (k < (Meff / 2u)) ? (int32_t)k : ((int32_t)k - (int32_t)Meff);
+            int32_t ch_mhz = (int32_t)center_mhz + signed_k * 20 + offset_mhz;
+            if (is_2g) {
+                if (!is_valid_2g_channel_mhz(ch_mhz)) continue;
+            } else {
+                if (ch_mhz < 2400 || ch_mhz > 7200) continue;
+            }
+            total += demod_channel_20m_2rx(ctx, ctx->sub_r[k], ctx->sub_i[k],
+                                           ctx->sub1_r[k], ctx->sub1_i[k], n_blocks,
+                                           start_ts_us, (uint16_t)ch_mhz, cal_db, cb, user);
+            if (is_2g) {
+                total += demod_dsss_20m_2rx(ctx, ctx->sub_r[k], ctx->sub_i[k],
+                                            ctx->sub1_r[k], ctx->sub1_i[k], n_blocks,
+                                            start_ts_us, (uint16_t)ch_mhz, cal_db, cb, user);
+            }
+        }
+    }
+
+    return total;
+}
+
+size_t wc_ofdm_process_dense14_2rx(wc_ofdm_ctx_t *ctx,
+                                   const uint32_t *words0, const uint32_t *words1,
+                                   size_t n_samp, size_t word_stride,
+                                   float mean_i0, float mean_q0,
+                                   float mean_i1, float mean_q1,
+                                   int invert_q,
+                                   uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
+                                   wc_ofdm_frame_cb cb, void *user) {
+    if (!ctx || !words0 || n_samp < 400u) return 0;
+    size_t stride = (word_stride > 0u) ? word_stride : 1u;
+    if (!words1) {
+        if (stride == 1u) {
+            return wc_ofdm_process_dense14(ctx, words0, n_samp, mean_i0, mean_q0, invert_q,
+                                           start_ts_us, center_mhz, cal_db, cb, user);
+        }
+        if (ensure_pair_cap(&ctx->in_r, &ctx->in_i, &ctx->max_in_len, n_samp) < 0) return 0;
+        float q_sign = invert_q ? -1.0f : 1.0f;
+        for (size_t k = 0; k < n_samp; k++) {
+            uint32_t w = words0[k * stride];
+            int32_t qv = (int32_t)(w & 0x3fffu);
+            int32_t iv = (int32_t)((w >> 16) & 0x3fffu);
+            if (qv >= 8192) qv -= 16384;
+            if (iv >= 8192) iv -= 16384;
+            ctx->in_r[k] = (float)iv - mean_i0;
+            ctx->in_i[k] = q_sign * ((float)qv - mean_q0);
+        }
+        return wc_ofdm_process_cf32(ctx, ctx->in_r, ctx->in_i, n_samp,
+                                    start_ts_us, center_mhz, cal_db, cb, user);
+    }
+    if (ensure_pair_cap(&ctx->in_r, &ctx->in_i, &ctx->max_in_len, n_samp) < 0 ||
+        ensure_pair_cap(&ctx->in1_r, &ctx->in1_i, &ctx->max_in1_len, n_samp) < 0) {
+        return 0;
+    }
+    float q_sign = invert_q ? -1.0f : 1.0f;
+    for (size_t k = 0; k < n_samp; k++) {
+        uint32_t w0 = words0[k * stride];
+        int32_t qv0 = (int32_t)(w0 & 0x3fffu);
+        int32_t iv0 = (int32_t)((w0 >> 16) & 0x3fffu);
+        if (qv0 >= 8192) qv0 -= 16384;
+        if (iv0 >= 8192) iv0 -= 16384;
+        ctx->in_r[k] = (float)iv0 - mean_i0;
+        ctx->in_i[k] = q_sign * ((float)qv0 - mean_q0);
+
+        uint32_t w1 = words1[k * stride];
+        int32_t qv1 = (int32_t)(w1 & 0x3fffu);
+        int32_t iv1 = (int32_t)((w1 >> 16) & 0x3fffu);
+        if (qv1 >= 8192) qv1 -= 16384;
+        if (iv1 >= 8192) iv1 -= 16384;
+        ctx->in1_r[k] = (float)iv1 - mean_i1;
+        ctx->in1_i[k] = q_sign * ((float)qv1 - mean_q1);
+    }
+    return wc_ofdm_process_cf32_2rx(ctx, ctx->in_r, ctx->in_i, ctx->in1_r, ctx->in1_i,
+                                    n_samp, start_ts_us, center_mhz, cal_db, cb, user);
 }
 
 /* Standard 18-byte Radiotap header:

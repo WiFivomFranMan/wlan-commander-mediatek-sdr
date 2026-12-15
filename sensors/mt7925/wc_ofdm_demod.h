@@ -58,6 +58,29 @@ size_t wc_ofdm_process_dense14(wc_ofdm_ctx_t *ctx,
                                uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
                                wc_ofdm_frame_cb cb, void *user);
 
+/* 2x2 MIMO L-LTF Maximal-Ratio Combining (MRC) demodulators across two RX chains.
+ * Supports arbitrary sample rates (20/40/80/160/320 Msps), per-chain noise variance
+ * estimation, automatic single-chain fallback (dead/no-antenna/low-SNR/CFO-divergence/DC-rail),
+ * CSI-weighted soft LLR scaling, and dual-chain 2.4 GHz DSSS duplicate suppression. */
+size_t wc_ofdm_process_cf32_2rx(wc_ofdm_ctx_t *ctx,
+                                const float *re0, const float *im0,
+                                const float *re1, const float *im1,
+                                size_t n_samp,
+                                uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
+                                wc_ofdm_frame_cb cb, void *user);
+
+/* Dual-chain DenseRaw14 wrapper. For interleaved 8 B/sample streams [Path0, Path1],
+ * pass words0 = buf, words1 = buf + 1, word_stride = 2. For separate contiguous
+ * buffers, pass word_stride = 1. */
+size_t wc_ofdm_process_dense14_2rx(wc_ofdm_ctx_t *ctx,
+                                   const uint32_t *words0, const uint32_t *words1,
+                                   size_t n_samp, size_t word_stride,
+                                   float mean_i0, float mean_q0,
+                                   float mean_i1, float mean_q1,
+                                   int invert_q,
+                                   uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
+                                   wc_ofdm_frame_cb cb, void *user);
+
 /* Build a standard 18-byte Radiotap header + MPDU into out_buf (must hold
  * 18 + frame->mpdu_len bytes). Returns total bytes written. */
 size_t wc_ofdm_build_radiotap(const wc_ofdm_frame_t *frame, uint8_t *out_buf, size_t out_cap);
