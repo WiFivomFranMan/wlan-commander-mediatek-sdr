@@ -835,7 +835,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  static const struct pci_device_id mt7925_pci_device_table[] = {
  	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7925),
  		.driver_data = (kernel_ulong_t)MT7925_FIRMWARE_WM },
-@@ -295,25 +298,39 @@
+@@ -295,25 +297,39 @@
  static u32 mt7925_rr(struct mt76_dev *mdev, u32 offset)
  {
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
@@ -880,7 +880,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  }
  
  static const struct mt792x_dma_layout mt7925_dma_layout = {
-@@ -702,9 +719,12 @@
+@@ -702,9 +718,12 @@
  	if (ret)
  		goto err_free_irq;
  
@@ -923,7 +923,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,1865 @@
+@@ -24,6 +31,1963 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -1300,14 +1300,80 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	return -EIO;
 +}
 +
++static inline u32 wc_iq12_to_14(u32 w)
++{
++	/* 0x05 2-chain tap emits signed 12b [23:12]=I12, [11:0]=Q12 (+optional
++	 * upper [31:24] band/slot tag); scale <<2 into 14b [29:16][13:0]. */
++	return ((w & 0x000fffU) << 2) | ((w & 0xfff000U) << 6);
++}
++
++static u32 wc27_unpack_chunk(u32 *dst, const u64 *src64, bool linear_4b,
++			     bool decim2, bool mimo_2ch, bool mimo_b0)
++{
++	u32 b, bad = 0;
++
++	if (linear_4b) {
++		memcpy(dst, src64, 8192U);
++	} else if (mimo_2ch) {
++		for (b = 0; b < 512U; b++) {
++			u64 v = src64[b * 2U];
++
++			dst[b * 2U] = wc_iq12_to_14((u32)v);
++			dst[b * 2U + 1U] = wc_iq12_to_14((u32)(v >> 32));
++		}
++	} else if (mimo_b0 && decim2) {
++		for (b = 0; b < 512U; b++) {
++			u32 w = (u32)src64[b * 2U];
++
++			dst[b * 2U] = w;
++			dst[b * 2U + 1U] = 0U;
++			if (unlikely(w & 0xc000c000U))
++				bad++;
++		}
++	} else if (mimo_b0) {
++		for (b = 0; b < 512U; b++) {
++			u64 v = src64[b * 2U];
++
++			dst[b * 4U] = (u32)v;
++			dst[b * 4U + 1U] = 0U;
++			dst[b * 4U + 2U] = (u32)(v >> 32);
++			dst[b * 4U + 3U] = 0U;
++			if (unlikely(v & 0xc000c000c000c000ULL))
++				bad++;
++		}
++	} else if (decim2) {
++		for (b = 0; b < 512U; b++) {
++			u32 w = (u32)src64[b * 2U];
++
++			dst[b] = w;
++			if (unlikely(w & 0xc000c000U))
++				bad++;
++		}
++	} else {
++		u64 *dst64 = (u64 *)dst;
++
++		for (b = 0; b < 512U; b++) {
++			u64 w = src64[b * 2U];
++
++			dst64[b] = w;
++			if (unlikely(w & 0xc000c000c000c000ULL))
++				bad++;
++		}
++	}
++	return bad;
++}
++
 +static int wc27_capture_burst(struct mt792x_dev *dev)
 +{
 +	struct mt76_dev *mdev = &dev->mt76;
 +	const struct mt76_bus_ops *ops = dev->bus_ops;
 +	u32 raw_bw = READ_ONCE(wc_burst_bw);
++	bool mimo = (READ_ONCE(wc_burst_mimo) != 0U);
 +	u32 n_chunks = clamp_t(u32, READ_ONCE(wc_burst_chunks), 64U, WC27_BURST_MAX_CHUNKS) & ~1U;
 +	u32 bw;
 +	bool band0 = (wc27_last_band == 2);
++	bool mimo_2ch = (mimo && !band0);
++	bool mimo_b0 = (mimo && band0);
 +	bool linear_4b, decim2;
 +	u32 uni_bw, dma_chunks, chunk_words;
 +	u64 max_dt_ns;
@@ -1316,6 +1382,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	const u32 tx_desc_mcu = 0xe0408000U;
 +	const u32 tx_desc_bar = 0x078000U;
 +	u32 band_sel = band0 ? 0U : 1U;
++	u32 orig_d440 = 0, orig_d464 = 0, orig_d468 = 0;
++	u32 orig_d448 = 0, orig_a1000 = 0, orig_a1004 = 0;
 +	u32 i, chunk, tx_didx = 0, rx_pending_kick = 0;
 +	u32 reaped = 0, overruns = 0, timeouts = 0, bad = 0, half = 0;
 +	u32 cr0 = 0, cr9 = 0, int_sta = 0, glo = 0;
@@ -1325,19 +1393,30 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	if (raw_bw == 99U)
 +		return -EOPNOTSUPP;
 +	bw = clamp_t(u32, raw_bw, 0U, 3U);
++	if (mimo && bw > 1U)
++		return -EINVAL;
 +	/* Band 0 (2.4 GHz) only populates words 0..1 of each 16B line (w2=0, w3=0)
 +	 * and clocks at ~2x Band 1 (uni_bw=0 -> ~40 Msps, uni_bw=1 -> ~80 Msps).
 +	 * Never enable linear_4b on Band 0 or half of every line is zero padding. */
-+	linear_4b = (!band0 && bw == 3U);
++	linear_4b = (!mimo && !band0 && bw == 3U);
 +	decim2 = (band0 && bw == 0U);
-+	if (band0)
-+		uni_bw = (bw >= 2U) ? 1U : 0U;
-+	else
-+		uni_bw = linear_4b ? 2U : bw;
-+	dma_chunks = decim2 ? (n_chunks * 2U) : n_chunks;
-+	chunk_words = linear_4b ? 2048U : decim2 ? 512U : 1024U;
-+	max_dt_ns = (uni_bw == 0U) ? (band0 ? 38000ULL : 75000ULL) :
-+		    (uni_bw == 1U) ? (band0 ? 20000ULL : 38000ULL) : 20000ULL;
++	if (mimo_2ch) {
++		uni_bw = bw;
++		dma_chunks = n_chunks * 2U;
++		chunk_words = 1024U;
++		max_dt_ns = (bw == 0U) ? 38000ULL : 20000ULL;
++	} else if (mimo_b0) {
++		uni_bw = 0U;
++		dma_chunks = decim2 ? (n_chunks * 2U) : n_chunks;
++		chunk_words = decim2 ? 1024U : 2048U;
++		max_dt_ns = 38000ULL;
++	} else {
++		uni_bw = band0 ? ((bw >= 2U) ? 1U : 0U) : (linear_4b ? 2U : bw);
++		dma_chunks = decim2 ? (n_chunks * 2U) : n_chunks;
++		chunk_words = linear_4b ? 2048U : decim2 ? 512U : 1024U;
++		max_dt_ns = (uni_bw == 0U) ? (band0 ? 38000ULL : 75000ULL) :
++			    (uni_bw == 1U) ? (band0 ? 20000ULL : 38000ULL) : 20000ULL;
++	}
 +
 +	if (wc27_direct_ring) {
 +		/* Re-arm any unconsumed slots from a previous partial read */
@@ -1417,6 +1496,20 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	wc27_wr(dev, 0x88009028, 0x00000001);
 +	ret = wc27_send_spectrum(dev, true, 1U, 2048U, uni_bw, band_sel);
 +	wc27_wr(dev, 0x88009028, 0x00000001);
++	if (!ret && mimo_2ch) {
++		orig_d440 = wc27_rr(dev, 0x831ad440U);
++		orig_d464 = wc27_rr(dev, 0x831ad464U);
++		orig_d468 = wc27_rr(dev, 0x831ad468U);
++		orig_d448 = wc27_rr(dev, 0x831ad448U);
++		orig_a1000 = wc27_rr(dev, 0x831a1000U);
++		orig_a1004 = wc27_rr(dev, 0x831a1004U);
++		wc27_wr(dev, 0x831ad440U, (orig_d440 & ~0xffU) | 0x11U);
++		wc27_wr(dev, 0x831ad464U, 0x00000000U);
++		wc27_wr(dev, 0x831ad468U, 0x03020100U);
++		wc27_wr(dev, 0x831ad448U, 0x00200014U | ((3U - bw) << 16));
++		wc27_wr(dev, 0x831a1000U, 0x04090100U);
++		wc27_wr(dev, 0x831a1004U, (orig_a1004 & ~0x3ffU) | 0x05U);
++	}
 +
 +	if (!ret) {
 +		unsigned long irq_flags = 0;
@@ -1430,7 +1523,15 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		if (irq_masked)
 +			local_irq_save(irq_flags);
 +		tx_didx = ops->rr(mdev, 0x00230c) & (tx_cnt - 1U);
-+		/* Synchronize to first half boundary before starting timer */
++		/* Synchronize to a clean half-0 start; drain one wrap in 2ch MIMO
++		 * so post-start 0x831a1004=0x05 applies cleanly from sample 0. */
++		if (mimo_2ch) {
++			for (tries = 0; tries < 500; tries++) {
++				if (ops->rr(mdev, 0x0b30b4) >= 0x800U)
++					break;
++				udelay(1);
++			}
++		}
 +		for (tries = 0; tries < 500; tries++) {
 +			if (ops->rr(mdev, 0x0b30b4) < 0x800U)
 +				break;
@@ -1489,28 +1590,9 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +					const u64 *src64 = (const u64 *)wc27_rx_slot[wc27_rx_tail];
 +
 +					dma_sync_single_for_cpu(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
-+					if (linear_4b) {
-+						u64 *dst64 = (u64 *)(wc27_burst_buf + reaped * chunk_words);
-+						memcpy(dst64, src64, 8192U);
-+					} else if (decim2) {
-+						u32 *dst32 = wc27_burst_buf + reaped * chunk_words;
-+						u32 b;
-+						for (b = 0; b < 512U; b++) {
-+							u32 w = (u32)src64[b * 2U];
-+							dst32[b] = w;
-+							if (unlikely(w & 0xc000c000U))
-+								bad++;
-+						}
-+					} else {
-+						u64 *dst64 = (u64 *)(wc27_burst_buf + reaped * chunk_words);
-+						u32 b;
-+						for (b = 0; b < 512U; b++) {
-+							u64 w = src64[b * 2U];
-+							dst64[b] = w;
-+							if (unlikely(w & 0xc000c000c000c000ULL))
-+								bad++;
-+						}
-+					}
++					bad += wc27_unpack_chunk(wc27_burst_buf + reaped * chunk_words,
++								 src64, linear_4b, decim2,
++								 mimo_2ch, mimo_b0);
 +					dma_sync_single_for_device(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
 +					wc27_rx_desc[wc27_rx_tail].ctrl = cpu_to_le32(8192U << 16);
 +					wc27_rx_cidx = wc27_rx_tail;
@@ -1570,28 +1652,9 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +						const u64 *src64 = (const u64 *)wc27_rx_slot[wc27_rx_tail];
 +
 +						dma_sync_single_for_cpu(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
-+						if (linear_4b) {
-+							u64 *dst64 = (u64 *)(wc27_burst_buf + reaped * chunk_words);
-+							memcpy(dst64, src64, 8192U);
-+						} else if (decim2) {
-+							u32 *dst32 = wc27_burst_buf + reaped * chunk_words;
-+							u32 b;
-+							for (b = 0; b < 512U; b++) {
-+								u32 w = (u32)src64[b * 2U];
-+								dst32[b] = w;
-+								if (unlikely(w & 0xc000c000U))
-+									bad++;
-+							}
-+						} else {
-+							u64 *dst64 = (u64 *)(wc27_burst_buf + reaped * chunk_words);
-+							u32 b;
-+							for (b = 0; b < 512U; b++) {
-+								u64 w = src64[b * 2U];
-+								dst64[b] = w;
-+								if (unlikely(w & 0xc000c000c000c000ULL))
-+									bad++;
-+							}
-+						}
++						bad += wc27_unpack_chunk(wc27_burst_buf + reaped * chunk_words,
++									 src64, linear_4b, decim2,
++									 mimo_2ch, mimo_b0);
 +						dma_sync_single_for_device(mdev->dev, p, 8192U, DMA_FROM_DEVICE);
 +						wc27_rx_desc[wc27_rx_tail].ctrl = cpu_to_le32(8192U << 16);
 +						wc27_rx_cidx = wc27_rx_tail;
@@ -1616,6 +1679,14 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		glo = ops->rr(mdev, 0x0d4208);
 +		wc27_send_spectrum(dev, false, 0U, 0U, 0U, band_sel);
 +	}
++	if (!ret && mimo_2ch) {
++		wc27_wr(dev, 0x831a1004U, orig_a1004);
++		wc27_wr(dev, 0x831a1000U, orig_a1000);
++		wc27_wr(dev, 0x831ad448U, orig_d448);
++		wc27_wr(dev, 0x831ad468U, orig_d468);
++		wc27_wr(dev, 0x831ad464U, orig_d464);
++		wc27_wr(dev, 0x831ad440U, orig_d440);
++	}
 +
 +	wc27_wr(dev, 0x88009028, 0x00000400);
 +	wc27_wr(dev, 0x88009004, 0);
@@ -1630,8 +1701,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	wc27_burst_bytes = reaped * (chunk_words * 4U);
 +
 +	dev_info(mdev->dev,
-+		 "WC MT7927 DMA-burst: bw=%u band=%u uni=%u ret=%d reaped=%u/%u overruns=%u to=%u int=%08x glo=%08x bad=%u dur_us=%llu\n",
-+		 bw, band0 ? 0U : 1U, uni_bw, ret, reaped, dma_chunks, overruns, timeouts,
++		 "WC MT7927 DMA-burst: bw=%u band=%u uni=%u mimo=%u ret=%d reaped=%u/%u overruns=%u to=%u int=%08x glo=%08x bad=%u dur_us=%llu\n",
++		 bw, band0 ? 0U : 1U, uni_bw, mimo ? 1U : 0U, ret, reaped, dma_chunks, overruns, timeouts,
 +		 int_sta, glo, bad, (unsigned long long)div_u64(t1_ns - t0_ns, 1000U));
 +
 +	return ret;
@@ -1657,7 +1728,10 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +static dma_addr_t wc25_rx_slot_dma[WC25_DMA_RING_CNT];
 +static bool wc25_orig_saved;
 +static u32 wc25_orig_d464;
++static u32 wc25_orig_d468;
 +static u32 wc25_orig_cr12;
++static u32 wc25_orig_a1000;
++static u32 wc25_orig_a1004;
 +static u32 wc_sdr_cur_freq_mhz;
 +static u32 wc_sdr_last_ca4;
 +static bool wc_sdr_in_2g;
@@ -1780,7 +1854,10 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +	if (!wc25_orig_saved) {
 +		wc25_orig_d464 = wc_sdr_mmio_rr(dev, 0x830ad464U);
++		wc25_orig_d468 = wc_sdr_mmio_rr(dev, 0x830ad468U);
 +		wc25_orig_cr12 = wc_sdr_mmio_rr(dev, 0x820230c0U);
++		wc25_orig_a1000 = wc_sdr_mmio_rr(dev, 0x830a1000U);
++		wc25_orig_a1004 = wc_sdr_mmio_rr(dev, 0x830a1004U);
 +		wc25_orig_saved = true;
 +	}
 +
@@ -1826,11 +1903,22 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		wc_sdr_mmio_wr(dev, 0x830ad440U, (d440_cur & ~0xffU) | 0x10U);
 +		wc_sdr_mmio_wr(dev, 0x830ad464U, 0x00000010U);
 +		wc_sdr_mmio_wr(dev, 0x830ad468U, 0x00000000U);
++		wc_sdr_mmio_wr(dev, 0x830a1000U, wc25_orig_a1000);
++		wc_sdr_mmio_wr(dev, 0x830a1004U, (wc25_orig_a1004 & ~0x3ffU) | 0x10U);
++	} else if (mimo) {
++		d448 = 0x00200014U | ((3U - bw) << 16);
++		wc_sdr_mmio_wr(dev, 0x830ad440U, (d440_cur & ~0xffU) | 0x11U);
++		wc_sdr_mmio_wr(dev, 0x830ad464U, 0x00000000U);
++		wc_sdr_mmio_wr(dev, 0x830ad468U, 0x03020100U);
++		wc_sdr_mmio_wr(dev, 0x830a1000U, 0x04090100U);
++		wc_sdr_mmio_wr(dev, 0x830a1004U, (wc25_orig_a1004 & ~0x3ffU) | 0x05U);
 +	} else {
 +		d448 = 0x00200014U | ((3U - bw) << 16);
 +		wc_sdr_mmio_wr(dev, 0x830ad440U, (d440_cur & ~0xffU) | 0x11U);
 +		wc_sdr_mmio_wr(dev, 0x830ad464U, wc25_orig_d464);
 +		wc_sdr_mmio_wr(dev, 0x830ad468U, 0x00000100U);
++		wc_sdr_mmio_wr(dev, 0x830a1000U, wc25_orig_a1000);
++		wc_sdr_mmio_wr(dev, 0x830a1004U, (wc25_orig_a1004 & ~0x3ffU) | 0x10U);
 +	}
 +	wc_sdr_mmio_wr(dev, 0x830ad448U, d448);
 +	wc_sdr_mmio_wr(dev, 0x83081000U, wc25_dfe_cbw(wc_sdr_cur_freq_mhz, eff_bw));
@@ -1890,7 +1978,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +					dst_w[0] = dst_w[1]; /* overwrite 0x38001000 RXD0 */
 +					out_samps += 1024U;
 +				} else if (mimo) {
-+					memcpy(dst_w, src_w, 4096U);
++					for (k = 1U; k < 1024U; k++)
++						dst_w[k] = wc_iq12_to_14(src_w[k]);
 +					dst_w[0] = dst_w[2]; /* Path0[0] = Path0[1], keep Path1[0] at dst_w[1] */
 +					out_samps += 1024U;
 +				} else {
@@ -1934,6 +2023,12 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	wc_sdr_mmio_wr(dev, 0x82023090U, 0x00000400U);
 +	wc_sdr_mmio_wr(dev, 0x88009004U, 0x00000000U);
 +	wc_sdr_mmio_wr(dev, 0x88009028U, 0x00000400U);
++	if (mimo) {
++		wc_sdr_mmio_wr(dev, 0x830a1004U, wc25_orig_a1004);
++		wc_sdr_mmio_wr(dev, 0x830a1000U, wc25_orig_a1000);
++		wc_sdr_mmio_wr(dev, 0x830ad468U, wc25_orig_d468);
++		wc_sdr_mmio_wr(dev, 0x830ad464U, wc25_orig_d464);
++	}
 +	if (linear_4b || mimo) {
 +		const u64 *buf64 = (const u64 *)wc27_burst_buf;
 +		u32 n64 = out_samps >> 1;
@@ -2047,9 +2142,12 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			}
 +		}
 +	} else {
-+		ret = (wc27_burst_buf && wc27_burst_bytes) ?
-+		      simple_read_from_buffer(ubuf, count, ppos, wc27_burst_buf, wc27_burst_bytes) :
-+		      -ENODATA;
++		if (*ppos > 0 && *ppos >= wc27_burst_bytes)
++			ret = 0;
++		else
++			ret = (wc27_burst_buf && wc27_burst_bytes) ?
++			      simple_read_from_buffer(ubuf, count, ppos, wc27_burst_buf, wc27_burst_bytes) :
++			      -ENODATA;
 +	}
 +	mutex_unlock(&wc27_burst_lock);
 +	return ret;
@@ -2789,7 +2887,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +1911,86 @@
+@@ -45,9 +2009,86 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  

@@ -934,14 +934,8 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
 
     int is_mt7927 = detect_is_mt7927();
     int want_mimo = (mimo || xspec) ? 1 : 0;
-    if (is_mt7927 && want_mimo) {
-        fprintf(stderr, "warn: MT7927 iq_burst is 1-chain only; falling back from --mimo/--xspec to 1-chain\n");
-        mimo = 0;
-        xspec = 0;
-        want_mimo = 0;
-    }
-    if (!is_mt7927 && want_mimo && iq_rate_msps > 40u) {
-        fprintf(stderr, "warn: MT7925 2-chain --mimo/--xspec supports <=40 Msps; clamping %u -> 40 Msps\n",
+    if (want_mimo && iq_rate_msps > 40u) {
+        fprintf(stderr, "warn: 2-chain --mimo/--xspec supports <=40 Msps; clamping %u -> 40 Msps\n",
                 iq_rate_msps);
         iq_rate_msps = 40u;
     }
@@ -949,7 +943,7 @@ static int run_iq_scan(const uint16_t *hops, int n_hops, int dwell_ms, double du
 
     uint32_t w_bw = (iq_rate_msps >= 160u) ? 3u : (iq_rate_msps >= 80u) ? 2u : (iq_rate_msps >= 40u) ? 1u : 0u;
     uint16_t eff_rate = (w_bw == 3u) ? 160u : (w_bw == 2u) ? 80u : (w_bw == 1u) ? 40u : 20u;
-    uint32_t samps_per_chunk = (is_mt7927 && w_bw == 3u) ? 2048u : 1024u;
+    uint32_t samps_per_chunk = (is_mt7927 && !want_mimo && w_bw == 3u) ? 2048u : 1024u;
     double chunk_ms = (double)samps_per_chunk / ((double)eff_rate * 1000.0);
     uint32_t total_chunks = (uint32_t)ceil((double)dwell_ms / chunk_ms);
     int sub_reads = 1;
