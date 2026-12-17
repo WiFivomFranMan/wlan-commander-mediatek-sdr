@@ -293,6 +293,7 @@ typedef struct {
     int count;
     uint16_t ch[16];
     uint8_t rate[16];
+    uint16_t len[16];
     char ssid[16][33];
 } rx_log_t;
 
@@ -302,6 +303,7 @@ static void on_frame(const wc_ofdm_frame_t *f, void *user) {
     int idx = log->count++;
     log->ch[idx] = f->channel_mhz;
     log->rate[idx] = f->rate_500kbps;
+    log->len[idx] = f->mpdu_len;
     /* Extract SSID IE (offset 36 in standard beacon: 24B MAC + 12B fixed) */
     if (f->mpdu_len > 38 && f->mpdu[36] == 0) {
         uint8_t slen = f->mpdu[37];
@@ -706,6 +708,260 @@ static void run_mimo_2rx_tests(void) {
     }
 }
 
+static void qpsk_phasor(int q, float *cr, float *ci) {
+    switch (q & 3) {
+        case 0:  *cr =  1.0f; *ci =  0.0f; break;
+        case 1:  *cr =  0.0f; *ci =  1.0f; break;
+        case 2:  *cr = -1.0f; *ci =  0.0f; break;
+        default: *cr =  0.0f; *ci = -1.0f; break;
+    }
+}
+
+static size_t synth_dsss_cck_20m(const uint8_t *mpdu, size_t mlen,
+                                 uint8_t rate_500kbps, int is_short, float frac_shift,
+                                 float *out_r, float *out_i, size_t max_n20) {
+    static const int8_t kB11[11] = { 1, -1, 1, 1, -1, 1, 1, 1, -1, -1, -1 };
+    uint8_t raw_bits[20480];
+    uint8_t scr_bits[20480];
+    size_t nb = 0;
+    if (!is_short) {
+        for (int i = 0; i < 128; i++) raw_bits[nb++] = 1u;
+        for (int i = 0; i < 16; i++)  raw_bits[nb++] = (uint8_t)((0xf3a0u >> i) & 1u);
+    } else {
+        for (int i = 0; i < 56; i++)  raw_bits[nb++] = 0u;
+        for (int i = 0; i < 16; i++)  raw_bits[nb++] = (uint8_t)((0x05cfu >> i) & 1u);
+    }
+    size_t hdr_off = nb;
+    uint8_t sig = 0x0au, srv = 0x00u;
+    uint16_t lus = 0;
+    if (rate_500kbps == 2u) {
+        sig = 0x0au; lus = (uint16_t)(mlen * 8u);
+    } else if (rate_500kbps == 4u) {
+        sig = 0x14u; lus = (uint16_t)(mlen * 4u);
+    } else if (rate_500kbps == 11u) {
+        sig = 0x37u; lus = (uint16_t)((mlen * 16u + 10u) / 11u);
+    } else {
+        sig = 0x6eu;
+        lus = (uint16_t)((mlen * 8u + 10u) / 11u);
+        if ((lus * 11u - (uint32_t)mlen * 8u) >= 8u) srv = 0x80u;
+    }
+    for (int i = 0; i < 8; i++)  raw_bits[nb++] = (sig >> i) & 1u;
+    for (int i = 0; i < 8; i++)  raw_bits[nb++] = (srv >> i) & 1u;
+    for (int i = 0; i < 16; i++) raw_bits[nb++] = (uint8_t)((lus >> i) & 1u);
+    uint16_t crc16 = 0xffffu;
+    for (int i = 0; i < 32; i++) {
+        uint16_t fb = ((uint16_t)raw_bits[hdr_off + (size_t)i] ^ (crc16 >> 15)) & 1u;
+        crc16 = (uint16_t)((crc16 << 1) ^ (fb ? 0x1021u : 0u));
+    }
+    crc16 = (uint16_t)(~crc16);
+    for (int i = 0; i < 16; i++) raw_bits[nb++] = (uint8_t)((crc16 >> (15 - i)) & 1u);
+    size_t data_off = nb;
+    for (size_t bi = 0; bi < mlen; bi++) {
+        for (int b = 0; b < 8; b++) raw_bits[nb++] = (mpdu[bi] >> b) & 1u;
+    }
+
+    uint32_t tx_sc = 0x6bu;
+    for (size_t i = 0; i < nb; i++) {
+        uint8_t sb = (uint8_t)((raw_bits[i] ^ ((tx_sc >> 3) & 1u) ^ ((tx_sc >> 6) & 1u)) & 1u);
+        tx_sc = ((tx_sc << 1) | sb) & 0x7fu;
+        scr_bits[i] = sb;
+    }
+
+    size_t max_chips = 26000u;
+    float *chip_r = (float *)calloc(max_chips, sizeof(float));
+    float *chip_i = (float *)calloc(max_chips, sizeof(float));
+    assert(chip_r && chip_i);
+    size_t nc = 0;
+    float pr = 1.0f, pi = 0.0f;
+    size_t bi = 0;
+    while (bi < data_off) {
+        int dqpsk = (is_short && bi >= hdr_off);
+        if (!dqpsk) {
+            if (scr_bits[bi++]) { pr = -pr; pi = -pi; }
+        } else {
+            uint8_t b0 = scr_bits[bi++], b1 = scr_bits[bi++];
+            float nr = pr, ni = pi;
+            if (b0 == 0 && b1 == 1)      { nr = -pi; ni =  pr; }
+            else if (b0 == 1 && b1 == 1) { nr = -pr; ni = -pi; }
+            else if (b0 == 1 && b1 == 0) { nr =  pi; ni = -pr; }
+            pr = nr; pi = ni;
+        }
+        for (int k = 0; k < 11; k++) {
+            chip_r[nc] = pr * (float)kB11[k];
+            chip_i[nc] = pi * (float)kB11[k];
+            nc++;
+        }
+    }
+
+    if (rate_500kbps <= 4u) {
+        int dqpsk = (rate_500kbps == 4u);
+        while (bi < nb) {
+            if (!dqpsk) {
+                if (scr_bits[bi++]) { pr = -pr; pi = -pi; }
+            } else {
+                uint8_t b0 = scr_bits[bi++], b1 = scr_bits[bi++];
+                float nr = pr, ni = pi;
+                if (b0 == 0 && b1 == 1)      { nr = -pi; ni =  pr; }
+                else if (b0 == 1 && b1 == 1) { nr = -pr; ni = -pi; }
+                else if (b0 == 1 && b1 == 0) { nr =  pi; ni = -pr; }
+                pr = nr; pi = ni;
+            }
+            for (int k = 0; k < 11; k++) {
+                chip_r[nc] = pr * (float)kB11[k];
+                chip_i[nc] = pi * (float)kB11[k];
+                nc++;
+            }
+        }
+    } else {
+        int is_11m = (rate_500kbps == 22u);
+        size_t sym = 0;
+        while (bi < nb) {
+            uint8_t d0 = scr_bits[bi++], d1 = scr_bits[bi++];
+            float nr = pr, ni = pi;
+            if (d0 == 0 && d1 == 1)      { nr = -pi; ni =  pr; }
+            else if (d0 == 1 && d1 == 1) { nr = -pr; ni = -pi; }
+            else if (d0 == 1 && d1 == 0) { nr =  pi; ni = -pr; }
+            if (sym & 1u) { nr = -nr; ni = -ni; }
+            pr = nr; pi = ni;
+
+            int q2, q3, q4;
+            if (is_11m) {
+                q2 = (scr_bits[bi] << 1) | scr_bits[bi + 1];
+                q3 = (scr_bits[bi + 2] << 1) | scr_bits[bi + 3];
+                q4 = (scr_bits[bi + 4] << 1) | scr_bits[bi + 5];
+                bi += 6;
+            } else {
+                uint8_t d2 = scr_bits[bi++], d3 = scr_bits[bi++];
+                q2 = d2 ? 3 : 1;
+                q3 = 0;
+                q4 = d3 ? 2 : 0;
+            }
+            const int ph[8] = { q2 + q3 + q4, q3 + q4, q2 + q4, q4, q2 + q3, q3, q2, 0 };
+            const float sgn[8] = { 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f };
+            for (int c = 0; c < 8; c++) {
+                float qr, qi;
+                qpsk_phasor(ph[c], &qr, &qi);
+                chip_r[nc] = sgn[c] * (pr * qr - pi * qi);
+                chip_i[nc] = sgn[c] * (pr * qi + pi * qr);
+                nc++;
+            }
+            sym++;
+        }
+    }
+
+    memset(out_r, 0, max_n20 * sizeof(float));
+    memset(out_i, 0, max_n20 * sizeof(float));
+    const double step = 20.0 / 11.0;
+    size_t ns = (size_t)ceil((double)nc * step + (double)frac_shift) + 2u;
+    assert(ns <= max_n20);
+    for (size_t k = 0; k < nc; k++) {
+        double c0 = (double)k * step + (double)frac_shift;
+        double c1 = c0 + step;
+        size_t m0 = (c0 > 0.0) ? (size_t)floor(c0) : 0u;
+        size_t m1 = (size_t)ceil(c1);
+        if (m1 > ns) m1 = ns;
+        for (size_t m = m0; m < m1; m++) {
+            double lo = (c0 > (double)m) ? c0 : (double)m;
+            double hi = (c1 < (double)(m + 1u)) ? c1 : (double)(m + 1u);
+            if (hi > lo) {
+                float w = (float)(hi - lo);
+                out_r[m] += w * chip_r[k];
+                out_i[m] += w * chip_i[k];
+            }
+        }
+    }
+    free(chip_r);
+    free(chip_i);
+    return ns;
+}
+
+static void run_cck_tests(void) {
+    printf("\n=== Testing IEEE 802.11 Clause 16 5.5/11 Mbps CCK (long/short, SERVICE LE, AWGN, 2x2 dedup) ===\n");
+    const size_t n20 = 12000u;
+    float *s_r = (float *)malloc(n20 * sizeof(float));
+    float *s_i = (float *)malloc(n20 * sizeof(float));
+    float *s1_r = (float *)malloc(n20 * sizeof(float));
+    float *s1_i = (float *)malloc(n20 * sizeof(float));
+    assert(s_r && s_i && s1_r && s1_i);
+
+    wc_ofdm_ctx_t *ctx = wc_ofdm_create(20);
+    assert(ctx != NULL);
+
+    /* Test 5.5M (long & short) and 11M (long & short, both SERVICE 0x00 and SERVICE 0x80 LE=1) */
+    const struct {
+        const char *ssid;
+        uint8_t rate_500k;
+        int is_short;
+        float cfo_hz;
+        float frac_shift;
+        uint8_t expect_le;
+    } cases[] = {
+        { "WC-CCK-5M5-LONG",    11u, 0, +35000.0f, 10.00f, 0u },
+        { "WC-CCK-5M5-SHRT",    11u, 1, -42000.0f, 10.40f, 0u },
+        { "WC-CCK-11M",         22u, 0, +25000.0f, 10.35f, 1u }, /* 48+10 = 58 -> 58%11=3 -> LE=1 (len_us=43) */
+        { "WC-CCK-11M0",        22u, 0, -30000.0f, 10.25f, 0u }, /* 48+11 = 59 -> 59%11=4 -> LE=0 (len_us=43) */
+        { "WC-CCK-11M-SHORT1",  22u, 1, -65000.0f, 10.45f, 1u }, /* 48+17 = 65 -> 65%11=10 -> LE=1 (len_us=48) */
+        { "WC-CCK-11M-SHORT18", 22u, 1, +48000.0f, 10.15f, 0u }, /* 48+18 = 66 -> 66%11=0 -> LE=0 (len_us=48) */
+    };
+
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, cases[ci].ssid, (uint8_t)(0x60 + ci));
+        uint16_t lus = (uint16_t)((mlen * 8u + 10u) / 11u);
+        uint8_t le = (cases[ci].rate_500k == 22u && (lus * 11u - (uint32_t)mlen * 8u) >= 8u) ? 1u : 0u;
+        assert(le == cases[ci].expect_le);
+
+        size_t ns = synth_dsss_cck_20m(mpdu, mlen, cases[ci].rate_500k, cases[ci].is_short,
+                                       cases[ci].frac_shift, s_r, s_i, n20);
+        for (size_t k = 0; k < ns; k++) { s_r[k] *= 800.0f; s_i[k] *= 800.0f; }
+        apply_cfo(s_r, s_i, ns, cases[ci].cfo_hz, 20e6f, 0.7f);
+        uint32_t rng = 0xCC001100u + (uint32_t)ci * 131u;
+        add_awgn(s_r, s_i, n20, 45.0f, &rng); /* ~25 dB SNR AWGN */
+
+        rx_log_t log = {0};
+        size_t got = wc_ofdm_process_cf32(ctx, s_r, s_i, n20, 7000ULL + ci * 1000ULL, 2437, -95.0f, on_frame, &log);
+        assert(got == 1u && log.count == 1);
+        assert(log.rate[0] == cases[ci].rate_500k && log.len[0] == mlen);
+        assert(strcmp(log.ssid[0], cases[ci].ssid) == 0);
+    }
+
+    /* Verify 2x2 DSSS/CCK duplicate suppression and 80 Msps wideband PFB CCK decode */
+    {
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-CCK-11M-2RX", 0x77);
+        size_t ns = synth_dsss_cck_20m(mpdu, mlen, 22u, 1, 20.0f, s_r, s_i, n20);
+        memset(s1_r, 0, n20 * sizeof(float));
+        memset(s1_i, 0, n20 * sizeof(float));
+        for (size_t k = 0; k < ns; k++) {
+            s_r[k] *= 600.0f; s_i[k] *= 600.0f;
+            if (k + 40u < n20) { s1_r[k + 40u] = s_r[k]; s1_i[k + 40u] = s_i[k]; }
+        }
+        rx_log_t l2 = {0};
+        size_t got2 = wc_ofdm_process_cf32_2rx(ctx, s_r, s_i, s1_r, s1_i, n20, 9000ULL, 2412, -95.0f, on_frame, &l2);
+        printf("  11 Mbps 2-RX CCK dedup (20 Msps): %zu emitted (expect 1)\n", got2);
+        assert(got2 == 1u && l2.count == 1 && l2.rate[0] == 22u && strcmp(l2.ssid[0], "WC-CCK-11M-2RX") == 0);
+
+        const uint32_t M80 = 4u;
+        const size_t n80 = n20 * M80;
+        float *w80_r = (float *)calloc(n80, sizeof(float));
+        float *w80_i = (float *)calloc(n80, sizeof(float));
+        assert(w80_r && w80_i);
+        mix_into_wideband(s_r, s_i, n20, w80_r, w80_i, n80, M80, -30.0f, +15000.0f, 1.0f, 0u);
+        wc_ofdm_ctx_t *ctx80 = wc_ofdm_create(80);
+        assert(ctx80 != NULL);
+        rx_log_t l80 = {0};
+        size_t got80 = wc_ofdm_process_cf32(ctx80, w80_r, w80_i, n80, 10000ULL, 2442, -95.0f, on_frame, &l80);
+        printf("  11 Mbps 80 Msps PFB CCK decode (Ch 1 @ -30 MHz): %zu emitted (expect 1)\n", got80);
+        assert(got80 == 1u && l80.ch[0] == 2412 && l80.rate[0] == 22u && strcmp(l80.ssid[0], "WC-CCK-11M-2RX") == 0);
+        wc_ofdm_destroy(ctx80);
+        free(w80_r); free(w80_i);
+    }
+
+    wc_ofdm_destroy(ctx);
+    free(s_r); free(s_i); free(s1_r); free(s1_i);
+    printf("  Clause 16 CCK (5.5/11 Mbps, long/short, SERVICE LE, AWGN, 2x2 dedup): ALL PASSED\n");
+}
+
 int main(void) {
     /* Test 1: 160 Msps (8 x 20 MHz), 4 simultaneous beacons at 6/12/24/36 Mbps */
     {
@@ -864,6 +1120,7 @@ int main(void) {
     }
 
     run_mimo_2rx_tests();
+    run_cck_tests();
 
     printf("\nALL_OFDM_DEMOD_TESTS_PASSED\n");
     return 0;

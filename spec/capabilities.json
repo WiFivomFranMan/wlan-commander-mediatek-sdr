@@ -194,25 +194,32 @@
       "chip": "mt7927",
       "transport": "pcie-gen3",
       "host_class": "arm64-linux-sensor-pcie-gen3",
-      "status": "experimental",
+      "status": "measured",
       "firmware_kind": "stock_mt7927_uni_cmd_0x30",
       "firmware_source": "gpl/mt7925-mt7927",
       "bands_ghz": ["2.4", "5", "6"],
       "rates": [
-        { "sample_rate_msps": 160, "usable_span_mhz": 160, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_snapshot", "iq_format": "DenseRaw14" },
+        { "sample_rate_msps": 20, "usable_span_mhz": 20, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14" },
+        { "sample_rate_msps": 40, "usable_span_mhz": 40, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14" },
+        { "sample_rate_msps": 40, "usable_span_mhz": 40, "bytes_per_sample": 16, "chains": 2, "mode": "debugfs_dma_burst_mimo", "iq_format": "DenseRaw14", "notes": "Gapless 2-chain MRC (640 MB/s raw over UMAC, 200/200 zero-overrun standalone bursts); UMAC 0x05 packs Path0+Path1 into 16 B/sample." },
+        { "sample_rate_msps": 80, "usable_span_mhz": 80, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14", "notes": "200/200 zero-overrun standalone bursts (640 MB/s)." },
+        { "sample_rate_msps": 80, "usable_span_mhz": 80, "bytes_per_sample": 16, "chains": 2, "mode": "debugfs_dma_burst_mimo", "iq_format": "DenseRaw14", "notes": "Hardware 80 Msps 2-chain 0x05 verified (d448=0x00210014), but 16 B/sample UMAC format demands 1,280 MB/s vs ~833 MB/s PCIe Gen3 x1 host ceiling (~51.5 Msps effective, chunk skips)." },
+        { "sample_rate_msps": 160, "usable_span_mhz": 160, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14", "notes": "Band 1 (5/6 GHz); Band 0 (2.4 GHz) hardware caps at 80 Msps." },
         { "sample_rate_msps": 320, "usable_span_mhz": 320, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_snapshot", "iq_format": "DenseRaw14" }
       ],
       "host_constraints": [
-        "Allwinner A733 boards cannot run MT7927 due to host reference-clock hardware limitation (not a firmware issue)."
+        "Allwinner A733 boards cannot run MT7927 due to host reference-clock hardware limitation (not a firmware issue).",
+        "On PCIe Gen3 x1 hosts (~833 MB/s DMA ceiling), 2-chain 0x05 (16 B/sample raw over UMAC) is gapless at 40 Msps (640 MB/s) and PCIe-bounded at 80 Msps (1,280 MB/s demanded)."
       ],
       "gain_control": {
         "phy_base": "0x83000000",
         "supports_gain_hold": false,
         "supports_lpf_override": false,
-        "register_restore_verified": false
+        "register_restore_verified": false,
+        "notes": "Read-only probe confirmed 0x83180004/0x83180008=0x62320000 (invariant across bands/BWs, bits 9..13=0), MT7921 gain regs=0, and rf(0x100)=LPF BW (0..4). Gain writes omitted pending stock FW restore verification."
       },
       "on_device_demod": true,
-      "evidence": null
+      "evidence": "evidence/mt7927-vs-be200-recall-2026-12-17.md"
     },
     {
       "id": "mt7922-pcie-unimplemented",

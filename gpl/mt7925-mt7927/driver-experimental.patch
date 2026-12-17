@@ -1,6 +1,6 @@
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c new/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c
---- orig/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c	2026-12-03 10:20:45.581224120 -0600
-+++ new/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c	2026-12-03 10:20:45.582846843 -0600
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c	2026-12-17 09:02:02.272381946 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c	2026-12-17 09:02:02.274936125 -0600
 @@ -1,8 +1,14 @@
  // SPDX-License-Identifier: BSD-3-Clause-Clear
  /* Copyright (C) 2023 MediaTek Inc. */
@@ -775,8 +775,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/debugfs.c new/drivers/n
  	if (mt76_is_mmio(&dev->mt76))
  		debugfs_create_devm_seqfile(dev->mt76.dev, "xmit-queues",
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/init.c new/drivers/net/wireless/mediatek/mt76/mt7925/init.c
---- orig/drivers/net/wireless/mediatek/mt76/mt7925/init.c	2026-12-03 10:20:45.584133491 -0600
-+++ new/drivers/net/wireless/mediatek/mt76/mt7925/init.c	2026-12-03 10:20:45.585392618 -0600
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/init.c	2026-12-17 09:02:02.272411451 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/init.c	2026-12-17 09:02:02.274415970 -0600
 @@ -143,7 +143,7 @@
  		}
  
@@ -796,8 +796,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/init.c new/drivers/net/
  
  static int mt7925_init_nan_cap(struct mt76_dev *mdev)
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c
---- orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c	2026-12-03 10:20:45.586212940 -0600
-+++ new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c	2026-12-03 10:20:45.587132247 -0600
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c	2026-12-17 09:02:02.272542564 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c	2026-12-17 09:02:02.274445335 -0600
 @@ -700,6 +700,9 @@
  	case MCU_UNI_EVENT_RSSI_MONITOR:
  		mt7925_mcu_rssi_monitor_event(dev, skb);
@@ -809,8 +809,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.c new/drivers/net/w
  		dev->fw_assert = true;
  		mt76_connac_mcu_coredump_event(&dev->mt76, skb, &dev->coredump);
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h
---- orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h	2026-12-03 10:20:45.588763965 -0600
-+++ new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h	2026-12-03 10:20:45.590108721 -0600
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h	2026-12-17 09:02:02.272588059 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h	2026-12-17 09:02:02.274602547 -0600
 @@ -762,4 +762,11 @@
  int
  mt7925_mcu_uni_bss_bcnft(struct mt792x_dev *dev,
@@ -824,8 +824,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h new/drivers/net/w
 +void mt7925_rx14_attach_pci(struct mt792x_dev *dev, bool attach);
  #endif
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
---- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-03 10:20:45.591406190 -0600
-+++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-03 10:20:45.592602911 -0600
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-17 09:02:02.272689006 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-17 09:02:02.274631500 -0600
 @@ -11,6 +11,8 @@
  #include "regd.h"
  #include "../dma.h"
@@ -905,8 +905,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  	mt76_free_device(&dev->mt76);
  	pci_free_irq_vectors(pdev);
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c
---- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c	2026-12-03 10:20:45.593801305 -0600
-+++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c	2026-12-03 10:20:45.594528315 -0600
+--- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c	2026-12-17 09:02:02.272739670 -0600
++++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c	2026-12-17 09:02:02.274740102 -0600
 @@ -1,7 +1,14 @@
  // SPDX-License-Identifier: BSD-3-Clause-Clear
  /* Copyright (C) 2023 MediaTek Inc. */
@@ -923,7 +923,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,1963 @@
+@@ -24,6 +31,1979 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -993,6 +993,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +static bool wc_sdr_is_mt7927;
 +static bool wc27_warmed_up;
 +static u8 wc27_last_band;
++static s8 wc27_last_5g_dfs = -1;
 +static bool wc27_p0_b8x_valid;
 +static bool wc27_p2_b8x_valid;
 +static u32 wc27_p0_b8x[3];
@@ -1393,7 +1394,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	if (raw_bw == 99U)
 +		return -EOPNOTSUPP;
 +	bw = clamp_t(u32, raw_bw, 0U, 3U);
-+	if (mimo && bw > 1U)
++	if (mimo && bw > (band0 ? 1U : 2U))
 +		return -EINVAL;
 +	/* Band 0 (2.4 GHz) only populates words 0..1 of each 16B line (w2=0, w3=0)
 +	 * and clocks at ~2x Band 1 (uni_bw=0 -> ~40 Msps, uni_bw=1 -> ~80 Msps).
@@ -1404,7 +1405,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		uni_bw = bw;
 +		dma_chunks = n_chunks * 2U;
 +		chunk_words = 1024U;
-+		max_dt_ns = (bw == 0U) ? 38000ULL : 20000ULL;
++		max_dt_ns = (bw == 0U) ? 50000ULL : 25000ULL;
 +	} else if (mimo_b0) {
 +		uni_bw = 0U;
 +		dma_chunks = decim2 ? (n_chunks * 2U) : n_chunks;
@@ -1414,8 +1415,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		uni_bw = band0 ? ((bw >= 2U) ? 1U : 0U) : (linear_4b ? 2U : bw);
 +		dma_chunks = decim2 ? (n_chunks * 2U) : n_chunks;
 +		chunk_words = linear_4b ? 2048U : decim2 ? 512U : 1024U;
-+		max_dt_ns = (uni_bw == 0U) ? (band0 ? 38000ULL : 75000ULL) :
-+			    (uni_bw == 1U) ? (band0 ? 20000ULL : 38000ULL) : 20000ULL;
++		max_dt_ns = (uni_bw == 0U) ? (band0 ? 50000ULL : 95000ULL) :
++			    (uni_bw == 1U) ? (band0 ? 25000ULL : 50000ULL) : 25000ULL;
 +	}
 +
 +	if (wc27_direct_ring) {
@@ -1572,7 +1573,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +			ops->wr(mdev, tx_desc_bar + slot * 16U + 4U,
 +				BIT(30) | (8192U << 16));
-+			wmb();
++			dma_wmb();
 +			wc27_tx_cidx = (wc27_tx_cidx + 1U) & (tx_cnt - 1U);
 +			ops->wr(mdev, 0x002308, wc27_tx_cidx);
 +			half ^= 1U;
@@ -2506,7 +2507,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	usleep_range(800, 1000);
 +	wc27_rf_wr(dev, port, 0xb80, b8x[0], false);
 +	wc27_rf_wr(dev, port, 0xb85, b8x[2], false);
-+	return wc27_rf_wr(dev, port, 0xb81, b8x[1], true);
++	return wc27_rf_wr(dev, port, 0xb81, b8x[1], false);
 +}
 +
 +static int wc27_tune_mhz(struct mt792x_dev *dev, u32 freq_mhz)
@@ -2523,9 +2524,11 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		port = 0;
 +		b8x = wc27_p0_b8x;
 +		b8x_valid = &wc27_p0_b8x_valid;
-+		wc27_rf_wr(dev, 0, 0xa40, 0x00000015, false);
-+		wc27_rf_wr(dev, 0, 0xa44, 0x00049600, false);
-+		wc27_last_band = 2;
++		if (wc27_last_band != 2) {
++			wc27_rf_wr(dev, 0, 0xa40, 0x00000015, false);
++			wc27_rf_wr(dev, 0, 0xa44, 0x00049600, false);
++			wc27_last_band = 2;
++		}
 +		n_int = (freq_mhz * 2U) / 65U;
 +		rem = (freq_mhz * 2U) % 65U;
 +		n_frac = (u32)div_u64(((u64)rem << 24) + 32U, 65U);
@@ -2534,40 +2537,49 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		port = 2;
 +		b8x = wc27_p2_b8x;
 +		b8x_valid = &wc27_p2_b8x_valid;
-+		wc27_rf_wr(dev, 2, 0x1e1, 0xc1f83f3f, false);
-+		wc27_rf_wr(dev, 2, 0x1e8, 0x00000004, false);
-+		wc27_rf_wr(dev, 2, 0xa40, 0x00100014, false);
-+		wc27_rf_wr(dev, 2, 0xa44, 0x00047500, false);
-+		wc27_rf_wr(dev, 2, 0xa52, 0x02070401, false);
-+		wc27_rf_wr(dev, 2, 0xa5a, 0x4004040c, false);
-+		wc27_rf_wr(dev, 2, 0xa5b, 0x03000003, false);
-+		wc27_rf_wr(dev, 2, 0xa63, 0x10000000, false);
-+		wc27_rf_wr(dev, 2, 0xbc6, 0x00682428, false);
-+		wc27_last_band = 6;
++		if (wc27_last_band != 6) {
++			wc27_rf_wr(dev, 2, 0x1e1, 0xc1f83f3f, false);
++			wc27_rf_wr(dev, 2, 0x1e8, 0x00000004, false);
++			wc27_rf_wr(dev, 2, 0xa40, 0x00100014, false);
++			wc27_rf_wr(dev, 2, 0xa44, 0x00047500, false);
++			wc27_rf_wr(dev, 2, 0xa52, 0x02070401, false);
++			wc27_rf_wr(dev, 2, 0xa5a, 0x4004040c, false);
++			wc27_rf_wr(dev, 2, 0xa5b, 0x03000003, false);
++			wc27_rf_wr(dev, 2, 0xa63, 0x10000000, false);
++			wc27_rf_wr(dev, 2, 0xbc6, 0x00682428, false);
++			wc27_last_band = 6;
++			wc27_last_5g_dfs = -1;
++		}
 +		ref_mhz = 208;
 +		cal = freq_mhz * 2U + 1U;
 +		n_int = freq_mhz / ref_mhz;
 +		rem = freq_mhz % ref_mhz;
 +		n_frac = (u32)div_u64(((u64)rem << 24) + (ref_mhz / 2U), ref_mhz);
 +	} else if (freq_mhz >= 5150 && freq_mhz < 5925) {
++		s8 is_dfs = (freq_mhz >= 5500 && freq_mhz <= 5660) ? 1 : 0;
 +		port = 2;
 +		b8x = wc27_p2_b8x;
 +		b8x_valid = &wc27_p2_b8x_valid;
-+		if (freq_mhz >= 5500 && freq_mhz <= 5660) {
-+			wc27_rf_wr(dev, 2, 0x1e1, 0xc1fa3f3f, false);
-+			wc27_rf_wr(dev, 2, 0x1e8, 0x00000002, false);
-+		} else {
-+			wc27_rf_wr(dev, 2, 0x1e1, 0xc1fb3f3f, false);
-+			wc27_rf_wr(dev, 2, 0x1e8, 0x00000003, false);
++		if (wc27_last_band != 5 || wc27_last_5g_dfs != is_dfs) {
++			if (is_dfs) {
++				wc27_rf_wr(dev, 2, 0x1e1, 0xc1fa3f3f, false);
++				wc27_rf_wr(dev, 2, 0x1e8, 0x00000002, false);
++			} else {
++				wc27_rf_wr(dev, 2, 0x1e1, 0xc1fb3f3f, false);
++				wc27_rf_wr(dev, 2, 0x1e8, 0x00000003, false);
++			}
++			wc27_last_5g_dfs = is_dfs;
 +		}
-+		wc27_rf_wr(dev, 2, 0xa40, 0x00000015, false);
-+		wc27_rf_wr(dev, 2, 0xa44, 0x00046500, false);
-+		wc27_rf_wr(dev, 2, 0xa52, 0x020a0700, false);
-+		wc27_rf_wr(dev, 2, 0xa5a, 0x40020309, false);
-+		wc27_rf_wr(dev, 2, 0xa5b, 0x07000103, false);
-+		wc27_rf_wr(dev, 2, 0xa63, 0x40000000, false);
-+		wc27_rf_wr(dev, 2, 0xbc6, 0x00501bd0, false);
-+		wc27_last_band = 5;
++		if (wc27_last_band != 5) {
++			wc27_rf_wr(dev, 2, 0xa40, 0x00000015, false);
++			wc27_rf_wr(dev, 2, 0xa44, 0x00046500, false);
++			wc27_rf_wr(dev, 2, 0xa52, 0x020a0700, false);
++			wc27_rf_wr(dev, 2, 0xa5a, 0x40020309, false);
++			wc27_rf_wr(dev, 2, 0xa5b, 0x07000103, false);
++			wc27_rf_wr(dev, 2, 0xa63, 0x40000000, false);
++			wc27_rf_wr(dev, 2, 0xbc6, 0x00501bd0, false);
++			wc27_last_band = 5;
++		}
 +		ref_mhz = 52;
 +		cal = freq_mhz * 4U + 1U;
 +		n_int = freq_mhz / ref_mhz;
@@ -2690,15 +2702,19 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +static ssize_t wc_sdr_gain_read(struct file *file, char __user *ubuf,
 +				size_t count, loff_t *ppos)
 +{
-+	char out[64];
-+	u32 agc = 0, ctrl = 0;
++	char out[96];
++	u32 agc = 0, ctrl = 0, b1_04 = 0, b1_08 = 0;
 +	int len;
 +
 +	if (wc_sdr_dev && is_mt7927(&wc_sdr_dev->mt76)) {
 +		agc = wc27_rr(wc_sdr_dev, 0x830a0004);
 +		ctrl = wc27_rr(wc_sdr_dev, 0x830a0000);
++		b1_04 = wc27_rr(wc_sdr_dev, 0x83180004);
++		b1_08 = wc27_rr(wc_sdr_dev, 0x83180008);
 +	}
-+	len = scnprintf(out, sizeof(out), "agc=0x%08x ctrl=0x%08x\n", agc, ctrl);
++	len = scnprintf(out, sizeof(out),
++			"agc=0x%08x ctrl=0x%08x b1_04=0x%08x b1_08=0x%08x\n",
++			agc, ctrl, b1_04, b1_08);
 +	return simple_read_from_buffer(ubuf, count, ppos, out, len);
 +}
 +
@@ -2887,7 +2903,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +2009,86 @@
+@@ -45,9 +2025,87 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  
@@ -2968,6 +2984,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	mutex_unlock(&wc27_burst_lock);
 +	wc27_warmed_up = false;
 +	wc27_last_band = 0;
++	wc27_last_5g_dfs = -1;
 +	wc27_p0_b8x_valid = false;
 +	wc27_p2_b8x_valid = false;
 +	wc_sdr_cur_band = 0;

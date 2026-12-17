@@ -1536,7 +1536,7 @@ static size_t demod_channel_20m_2rx(wc_ofdm_ctx_t *ctx,
     return decoded_frames;
 }
 
-/* ---- Single 20 MHz subchannel IEEE 802.11b Clause 15/16 DSSS (1/2 Mbps) demodulator ---- */
+/* ---- Single 20 MHz subchannel IEEE 802.11b Clause 15/16 DSSS/CCK (1/2/5.5/11 Mbps) demodulator ---- */
 static inline void barker_corr20(const float *sr, const float *si, size_t idx, float *zr, float *zi) {
     float ar = 0.0f, ai = 0.0f;
     for (int m = 0; m < 20; m++) {
@@ -1554,18 +1554,188 @@ static inline uint8_t dsss_descramble_bit(uint32_t *dsc, uint8_t in_bit) {
     return out;
 }
 
+static inline void dsss_slice_dqpsk(float cr, float ci, uint8_t *b0, uint8_t *b1) {
+    if (cr >= fabsf(ci))      { *b0 = 0u; *b1 = 0u; }
+    else if (ci > fabsf(cr))  { *b0 = 0u; *b1 = 1u; }
+    else if (-cr > fabsf(ci)) { *b0 = 1u; *b1 = 1u; }
+    else                      { *b0 = 1u; *b1 = 0u; }
+}
+
+static inline void cck_rot_neg_q(float r, float i, int q, float *or_p, float *oi_p) {
+    switch (q & 3) {
+        case 0:  *or_p =  r; *oi_p =  i; break;
+        case 1:  *or_p =  i; *oi_p = -r; break;
+        case 2:  *or_p = -r; *oi_p = -i; break;
+        default: *or_p = -i; *oi_p =  r; break;
+    }
+}
+
+/* Decode IEEE 802.11 Clause 16.4.6.5 CCK payload (5.5 or 11 Mbps) using exact
+ * fractional chip timing at 11 Mcps (20/11 samples/chip), intra-symbol & inter-symbol
+ * CFO derotation, FWT correlation over the 4 (5.5M) or 64 (11M) complementary
+ * codes, odd-symbol +pi rotation on phi1, and continuous self-sync descrambling. */
+static void demod_cck_payload(const float *sr, const float *si,
+                              double cck_base, uint16_t psdu_len, int is_11m,
+                              float cfo_ang, float h_prev_r, float h_prev_i,
+                              uint32_t h_dsc, uint8_t *mpdu_buf) {
+    const double chip_step = 20.0 / 11.0;
+    size_t n_syms = is_11m ? (size_t)psdu_len : ((size_t)psdu_len * 2u);
+
+    float chip_c[8], chip_s[8];
+    for (int c = 0; c < 8; c++) {
+        float ang = ((float)c - 3.5f) * (cfo_ang / 11.0f);
+        chip_c[c] = cosf(ang);
+        chip_s[c] = sinf(ang);
+    }
+    /* Time from center of last PLCP header symbol (data_sym_base - 10 samples) to
+     * center of CCK symbol 0 (data_sym_base + 80/11 samples) is 19/22 us.
+     * Consecutive CCK symbols are 8/11 us apart. */
+    float step0_c = cosf(cfo_ang * (19.0f / 22.0f));
+    float step0_s = sinf(cfo_ang * (19.0f / 22.0f));
+    float step_c  = cosf(cfo_ang * (8.0f / 11.0f));
+    float step_s  = sinf(cfo_ang * (8.0f / 11.0f));
+
+    for (size_t sym = 0; sym < n_syms; sym++) {
+        double sym_t0 = cck_base + (double)sym * (160.0 / 11.0);
+        float ur[8], ui[8];
+        for (int c = 0; c < 8; c++) {
+            double fidx = sym_t0 + ((double)c + 0.5) * chip_step - 0.5;
+            size_t i0 = (size_t)floor(fidx);
+            float frac = (float)(fidx - (double)i0);
+            float xr = sr[i0] + frac * (sr[i0 + 1u] - sr[i0]);
+            float xi = si[i0] + frac * (si[i0 + 1u] - si[i0]);
+            ur[c] = xr * chip_c[c] + xi * chip_s[c];
+            ui[c] = xi * chip_c[c] - xr * chip_s[c];
+        }
+        /* Strip fixed signs of c3 and c6 in Eq. (16-2) */
+        ur[3] = -ur[3]; ui[3] = -ui[3];
+        ur[6] = -ur[6]; ui[6] = -ui[6];
+
+        float best_mag2 = -1.0f;
+        float best_zr = 0.0f, best_zi = 0.0f;
+        int best_q2 = 0, best_q3 = 0, best_q4 = 0;
+
+        if (is_11m) {
+            for (int q2 = 0; q2 < 4; q2++) {
+                float a0r, a0i, a1r, a1i, a2r, a2i, a3r, a3i;
+                float t0r, t0i, t1r, t1i, t2r, t2i, t3r, t3i;
+                cck_rot_neg_q(ur[0], ui[0], q2, &t0r, &t0i);
+                cck_rot_neg_q(ur[2], ui[2], q2, &t1r, &t1i);
+                cck_rot_neg_q(ur[4], ui[4], q2, &t2r, &t2i);
+                cck_rot_neg_q(ur[6], ui[6], q2, &t3r, &t3i);
+                a0r = t0r + ur[1]; a0i = t0i + ui[1];
+                a1r = t1r + ur[3]; a1i = t1i + ui[3];
+                a2r = t2r + ur[5]; a2i = t2i + ui[5];
+                a3r = t3r + ur[7]; a3i = t3i + ui[7];
+
+                for (int q3 = 0; q3 < 4; q3++) {
+                    float s0r, s0i, s1r, s1i;
+                    cck_rot_neg_q(a0r, a0i, q3, &s0r, &s0i);
+                    cck_rot_neg_q(a2r, a2i, q3, &s1r, &s1i);
+                    float b0r = s0r + a1r, b0i = s0i + a1i;
+                    float b1r = s1r + a3r, b1i = s1i + a3i;
+
+                    for (int q4 = 0; q4 < 4; q4++) {
+                        float r4r, r4i;
+                        cck_rot_neg_q(b0r, b0i, q4, &r4r, &r4i);
+                        float zr = r4r + b1r, zi = r4i + b1i;
+                        float mag2 = zr * zr + zi * zi;
+                        if (mag2 > best_mag2) {
+                            best_mag2 = mag2;
+                            best_zr = zr;
+                            best_zi = zi;
+                            best_q2 = q2;
+                            best_q3 = q3;
+                            best_q4 = q4;
+                        }
+                    }
+                }
+            }
+        } else {
+            /* 5.5 Mbps: phi2 in {pi/2, 3pi/2} (q2 in {1,3}), phi3=0 (q3=0), phi4 in {0, pi} (q4 in {0,2}) */
+            for (int iq2 = 0; iq2 < 2; iq2++) {
+                int q2 = iq2 ? 3 : 1;
+                float t0r, t0i, t1r, t1i, t2r, t2i, t3r, t3i;
+                cck_rot_neg_q(ur[0], ui[0], q2, &t0r, &t0i);
+                cck_rot_neg_q(ur[2], ui[2], q2, &t1r, &t1i);
+                cck_rot_neg_q(ur[4], ui[4], q2, &t2r, &t2i);
+                cck_rot_neg_q(ur[6], ui[6], q2, &t3r, &t3i);
+                float b0r = (t0r + ur[1]) + (t1r + ur[3]);
+                float b0i = (t0i + ui[1]) + (t1i + ui[3]);
+                float b1r = (t2r + ur[5]) + (t3r + ur[7]);
+                float b1i = (t2i + ui[5]) + (t3i + ui[7]);
+                for (int iq4 = 0; iq4 < 2; iq4++) {
+                    int q4 = iq4 ? 2 : 0;
+                    float r4r, r4i;
+                    cck_rot_neg_q(b0r, b0i, q4, &r4r, &r4i);
+                    float zr = r4r + b1r, zi = r4i + b1i;
+                    float mag2 = zr * zr + zi * zi;
+                    if (mag2 > best_mag2) {
+                        best_mag2 = mag2;
+                        best_zr = zr;
+                        best_zi = zi;
+                        best_q2 = q2;
+                        best_q4 = q4;
+                    }
+                }
+            }
+        }
+
+        float dr = best_zr * h_prev_r + best_zi * h_prev_i;
+        float di = best_zi * h_prev_r - best_zr * h_prev_i;
+        h_prev_r = best_zr;
+        h_prev_i = best_zi;
+
+        float sc = (sym == 0u) ? step0_c : step_c;
+        float ss = (sym == 0u) ? step0_s : step_s;
+        float cr = dr * sc + di * ss;
+        float ci = di * sc - dr * ss;
+        if (sym & 1u) { cr = -cr; ci = -ci; } /* Table 16-4 odd-symbol +pi rotation */
+
+        uint8_t d0 = 0u, d1 = 0u;
+        dsss_slice_dqpsk(cr, ci, &d0, &d1);
+
+        if (is_11m) {
+            uint8_t bits[8] = {
+                d0, d1,
+                (uint8_t)((best_q2 >> 1) & 1), (uint8_t)(best_q2 & 1),
+                (uint8_t)((best_q3 >> 1) & 1), (uint8_t)(best_q3 & 1),
+                (uint8_t)((best_q4 >> 1) & 1), (uint8_t)(best_q4 & 1)
+            };
+            uint8_t bv = 0u;
+            for (int b = 0; b < 8; b++) {
+                bv |= (uint8_t)(dsss_descramble_bit(&h_dsc, bits[b]) << b);
+            }
+            mpdu_buf[sym] = bv;
+        } else {
+            uint8_t d2 = (best_q2 == 3) ? 1u : 0u;
+            uint8_t d3 = (best_q4 == 2) ? 1u : 0u;
+            uint8_t nib = 0u;
+            nib |= (uint8_t)(dsss_descramble_bit(&h_dsc, d0) << 0);
+            nib |= (uint8_t)(dsss_descramble_bit(&h_dsc, d1) << 1);
+            nib |= (uint8_t)(dsss_descramble_bit(&h_dsc, d2) << 2);
+            nib |= (uint8_t)(dsss_descramble_bit(&h_dsc, d3) << 3);
+            if ((sym & 1u) == 0u) {
+                mpdu_buf[sym >> 1] = nib;
+            } else {
+                mpdu_buf[sym >> 1] |= (uint8_t)(nib << 4);
+            }
+        }
+    }
+}
+
 static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                              const float *sr, const float *si, size_t n,
                              uint64_t start_ts_us, uint16_t ch_mhz, float cal_db,
                              wc_ofdm_frame_cb cb, void *user) {
-    /* Minimum short-preamble 14B MPDU = (72 + 24 + 14*4) * 20 = 3040 samples at 20 Msps */
-    if (n < 3040u) return 0;
+    /* Minimum short-preamble 14B MPDU at 11 Mbps = (72 + 24)*20 + ceil(14*160/11) ~ 2124 samples */
+    if (n < 2100u) return 0;
 
     size_t decoded_frames = 0;
     size_t min_start = 0;
     size_t pos = 0;
 
-    while (pos + 2400u < n) {
+    while (pos + 2100u <= n) {
         /* 1. Fast coarse energy check over 160 samples (8 us) */
         float raw_e = 0.0f;
         for (size_t i = 0; i < 160u; i += 2u) {
@@ -1596,6 +1766,7 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
         /* 3. Test all 20 symbol-timing phases tau in 0..19 over 8 symbols (160 samples) */
         int best_tau = 0;
         float best_coh = 0.0f;
+        float coh_arr[20];
         for (int tau = 0; tau < 20; tau++) {
             float coh = 0.0f;
             for (int s = 0; s < 8; s++) {
@@ -1603,6 +1774,7 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                 barker_corr20(sr, si, pos + (size_t)tau + (size_t)s * 20u, &zr, &zi);
                 coh += zr * zr + zi * zi;
             }
+            coh_arr[tau] = coh;
             if (coh > best_coh) {
                 best_coh = coh;
                 best_tau = tau;
@@ -1612,6 +1784,15 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
             pos += 320u;
             continue;
         }
+
+        /* Sub-sample parabolic timing refinement (within +-0.5 sample) for 11 Mcps CCK */
+        float y0 = coh_arr[(best_tau + 19) % 20];
+        float y1 = coh_arr[best_tau];
+        float y2 = coh_arr[(best_tau + 1) % 20];
+        float qdenom = 2.0f * (y0 - 2.0f * y1 + y2);
+        float sub_tau = (qdenom < -1e-9f) ? ((y0 - y2) / qdenom) : 0.0f;
+        if (sub_tau < -0.5f) sub_tau = -0.5f;
+        if (sub_tau > 0.5f)  sub_tau = 0.5f;
 
         /* 4. Walk Barker symbols from up to 64 symbols before pos to lock SYNC + SFD.
          *    Zero trig calls inside the preamble search loop: plain dr < 0 decodes 1 Mbps DBPSK
@@ -1678,16 +1859,13 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                     hdr_bits[hs] = dsss_descramble_bit(&h_dsc, (cr < 0.0f) ? 1u : 0u);
                 } else {
                     uint8_t b0, b1;
-                    if (cr >= fabsf(ci))      { b0 = 0u; b1 = 0u; }
-                    else if (ci > fabsf(cr))  { b0 = 0u; b1 = 1u; }
-                    else if (-cr > fabsf(ci)) { b0 = 1u; b1 = 1u; }
-                    else                      { b0 = 1u; b1 = 0u; }
+                    dsss_slice_dqpsk(cr, ci, &b0, &b1);
                     hdr_bits[2u * hs + 0u] = dsss_descramble_bit(&h_dsc, b0);
                     hdr_bits[2u * hs + 1u] = dsss_descramble_bit(&h_dsc, b1);
                 }
             }
 
-            /* Verify IEEE 802.11 Clause 15.2.3.5 PLCP CCITT CRC-16 */
+            /* Verify IEEE 802.11 Clause 15.2.3.5 / 16.2.3.6 PLCP CCITT CRC-16 */
             uint16_t crc16 = 0xffffu;
             for (int b = 0; b < 32; b++) {
                 uint16_t fb = ((uint16_t)hdr_bits[b] ^ (crc16 >> 15)) & 1u;
@@ -1702,29 +1880,61 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
 
             uint8_t sig_byte = 0;
             for (int b = 0; b < 8; b++) sig_byte |= (uint8_t)(hdr_bits[b] << b);
+            uint8_t srv_byte = 0;
+            for (int b = 0; b < 8; b++) srv_byte |= (uint8_t)(hdr_bits[8 + b] << b);
             uint16_t len_us = 0;
             for (int b = 0; b < 16; b++) len_us |= (uint16_t)(hdr_bits[16 + b] << b);
 
-            int is_2m = 0;
+            enum { DSSS_1M = 0, DSSS_2M = 1, DSSS_5M5 = 2, DSSS_11M = 3 } dsss_mode;
+            uint8_t rate_500k = 0;
             uint16_t psdu_len = 0;
             if (sig_byte == 0x0au && !is_short && (len_us % 8u) == 0u) {
-                is_2m = 0;
+                dsss_mode = DSSS_1M;
+                rate_500k = 2u;
                 psdu_len = len_us / 8u;
             } else if (sig_byte == 0x14u && (len_us % 4u) == 0u) {
-                is_2m = 1;
+                dsss_mode = DSSS_2M;
+                rate_500k = 4u;
                 psdu_len = len_us / 4u;
+            } else if (sig_byte == 0x37u && (srv_byte & 0x88u) == 0u) {
+                dsss_mode = DSSS_5M5;
+                rate_500k = 11u;
+                psdu_len = (uint16_t)(((uint32_t)len_us * 11u) / 16u);
+                if ((((uint32_t)psdu_len * 16u + 10u) / 11u) != (uint32_t)len_us) continue;
+            } else if (sig_byte == 0x6eu && (srv_byte & 0x08u) == 0u) {
+                dsss_mode = DSSS_11M;
+                rate_500k = 22u;
+                uint16_t raw_octets = (uint16_t)(((uint32_t)len_us * 11u) / 8u);
+                if (srv_byte & 0x80u) {
+                    if (raw_octets == 0u) continue;
+                    psdu_len = (uint16_t)(raw_octets - 1u);
+                } else {
+                    psdu_len = raw_octets;
+                }
+                if ((((uint32_t)psdu_len * 8u + 10u) / 11u) != (uint32_t)len_us) continue;
             } else {
                 continue;
             }
             if (psdu_len < 14u || psdu_len > WC_OFDM_MAX_MPDU) continue;
 
             size_t data_sym_base = hdr_sym_base + hdr_syms * 20u;
-            size_t data_syms = is_2m ? ((size_t)psdu_len * 4u) : ((size_t)psdu_len * 8u);
-            size_t pkt_end = data_sym_base + data_syms * 20u;
+            size_t pkt_end = 0;
+            double cck_base = (double)data_sym_base + (double)sub_tau;
+            if (dsss_mode == DSSS_1M) {
+                pkt_end = data_sym_base + (size_t)psdu_len * 8u * 20u;
+            } else if (dsss_mode == DSSS_2M) {
+                pkt_end = data_sym_base + (size_t)psdu_len * 4u * 20u;
+            } else {
+                size_t n_cck_syms = (dsss_mode == DSSS_5M5) ? ((size_t)psdu_len * 2u) : (size_t)psdu_len;
+                double last_idx = cck_base + ((double)(n_cck_syms - 1u) * 8.0 + 7.5) * (20.0 / 11.0) - 0.5;
+                size_t last_need = (size_t)floor(last_idx) + 2u;
+                size_t exact_end = (size_t)ceil(cck_base + (double)n_cck_syms * (160.0 / 11.0));
+                pkt_end = (last_need > exact_end) ? last_need : exact_end;
+            }
             if (pkt_end > n) break;
 
             memset(ctx->mpdu_buf, 0, psdu_len);
-            if (!is_2m) {
+            if (dsss_mode == DSSS_1M) {
                 for (uint16_t bi = 0; bi < psdu_len; bi++) {
                     uint8_t bv = 0;
                     for (int bit = 0; bit < 8; bit++) {
@@ -1740,7 +1950,7 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                     }
                     ctx->mpdu_buf[bi] = bv;
                 }
-            } else {
+            } else if (dsss_mode == DSSS_2M) {
                 for (uint16_t bi = 0; bi < psdu_len; bi++) {
                     uint8_t bv = 0;
                     for (int q = 0; q < 4; q++) {
@@ -1753,16 +1963,16 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                         float cr = ddr * cfo_c + ddi * cfo_s;
                         float ci = ddi * cfo_c - ddr * cfo_s;
                         uint8_t b0, b1;
-                        if (cr >= fabsf(ci))      { b0 = 0u; b1 = 0u; }
-                        else if (ci > fabsf(cr))  { b0 = 0u; b1 = 1u; }
-                        else if (-cr > fabsf(ci)) { b0 = 1u; b1 = 1u; }
-                        else                      { b0 = 1u; b1 = 0u; }
+                        dsss_slice_dqpsk(cr, ci, &b0, &b1);
                         uint8_t ob0 = dsss_descramble_bit(&h_dsc, b0);
                         uint8_t ob1 = dsss_descramble_bit(&h_dsc, b1);
                         bv |= (uint8_t)((ob0 << (2 * q)) | (ob1 << (2 * q + 1)));
                     }
                     ctx->mpdu_buf[bi] = bv;
                 }
+            } else {
+                demod_cck_payload(sr, si, cck_base, psdu_len, (dsss_mode == DSSS_11M),
+                                  cfo_ang, h_prev_r, h_prev_i, h_dsc, ctx->mpdu_buf);
             }
 
             uint32_t calc_crc = wc_ofdm_crc32(ctx->mpdu_buf, (size_t)psdu_len - 4u);
@@ -1786,7 +1996,7 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                 wc_ofdm_frame_t frame;
                 frame.ts_us = start_ts_us + (uint64_t)(sym0 / 20u);
                 frame.channel_mhz = ch_mhz;
-                frame.rate_500kbps = is_2m ? 4u : 2u;
+                frame.rate_500kbps = rate_500k;
                 frame.rssi_dbm = (int8_t)lrintf(rssi_f);
                 frame.mpdu_len = psdu_len;
                 frame.mpdu = ctx->mpdu_buf;
