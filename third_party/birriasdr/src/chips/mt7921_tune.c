@@ -238,9 +238,9 @@ static int select_band(birriasdr_dev_t *dev, bool high, bool band_6g)
 /* Preserve routing around a complete selected-oscillator calibration. The
  * caller owns register access; capture need not stop for this RF-only change.
  */
-static int retune_selected(birriasdr_dev_t *dev, uint64_t frequency_hz, unsigned fraction_bits)
+static int retune_selected(birriasdr_dev_t *dev, uint64_t frequency_hz, unsigned fraction_bits,
+                           bool high)
 {
-    bool high = frequency_hz >= MT_RF_5G_MIN_HZ;
     struct mt_2g_tuning plan;
     uint32_t routing;
     int result, restore;
@@ -263,7 +263,10 @@ int mt_set_frequency(birriasdr_dev_t *dev, uint64_t frequency_hz)
     uint32_t diagnostic;
     if (!mt_frequency_supported(frequency_hz))
         return BIRRIASDR_ERROR_UNSUPPORTED;
-    BS_TRY(retune_selected(dev, frequency_hz, MT_RF_FRACTION_BITS));
+    /* The channel-filtered path with the 20 MHz filter tunes above the center by
+     * the filter's offset; delivery turns the samples back (stream.c). */
+    BS_TRY(retune_selected(dev, bs_corrected_frequency(frequency_hz + bs_filter_offset(dev), dev->ppm),
+                           MT_RF_FRACTION_BITS, frequency_hz >= MT_RF_5G_MIN_HZ));
     BS_TRY(mt_rf_read(dev, MT_SYNTH_PORT, 0xd74, &diagnostic));
     return diagnostic == 0xfffff400 || diagnostic == 0x00000400 ?
            BIRRIASDR_ERROR_STATE : 0;
@@ -301,5 +304,5 @@ int mt_retune_2g_probe(birriasdr_dev_t *dev, uint64_t frequency_hz, unsigned fra
     BS_TRY(bs_read32(dev, BS_MMIO, 0x80021090, &control));
     if (state != 1 || go || (control & 2))
         return BIRRIASDR_ERROR_STATE;
-    return retune_selected(dev, frequency_hz, fraction_bits);
+    return retune_selected(dev, frequency_hz, fraction_bits, frequency_hz >= MT_RF_5G_MIN_HZ);
 }

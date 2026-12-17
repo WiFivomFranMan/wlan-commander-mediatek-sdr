@@ -14,8 +14,10 @@ anything, try the rough [proof of concept](#proof-of-concept).
 >
 > This is experimental software. The tested board starts from a channel 6
 > initialization profile, and the library tunes 2156 to 2610 MHz and 4500 to
-> 6615 MHz. Sensitivity across those ranges, frequency accuracy and gain are not
+> 6200 MHz. Sensitivity across those ranges, frequency accuracy and gain are not
 > calibrated. Use at your own risk.
+
+On a Flipper One, see the [Flipper One guide](docs/flipper-one.md).
 
 https://github.com/user-attachments/assets/64e9fbbd-1f16-4c7b-905c-5624b9c574b7
 
@@ -39,7 +41,7 @@ flowchart LR
 
 The host programs the radio front end and the capture engine directly through
 their registers. The capture engine writes samples into the chip's internal
-memory. A small original device program, only 1,632 bytes and loaded through the
+memory. A small original device program, only 1,664 bytes and loaded through the
 chip's built-in boot ROM, sends that memory to the host over USB. The library
 then checks the stream and hands complex samples to the application.
 
@@ -52,9 +54,10 @@ library embeds its assembled image.
 The tested hardware is the **COMFAST MT7961/MT7921AU dongle (`3574:6211`)**,
 which pairs an MT7961 digital die with an MT7972 analog die. By default the
 receiver is centered on Wi-Fi channel 6 (nominally 2437 MHz) and uses receive
-chain 0 at 40 million complex samples per second. You can select 10, 20 or 80
+chain 0, or chain 1 with `birriasdr_set_antenna`, at 40 million complex samples
+per second. You can select 10, 20 or 80
 million instead. The library can retune anywhere in the 2156 to 2610 MHz and
-4500 to 6615 MHz bands, even while streaming and across bands. Each rate pairs
+4500 to 6200 MHz bands, even while streaming and across bands. Each rate pairs
 an **analog filter with a digital bandwidth setting that matches its span**. The
 10 MSps rate uses the 20 MHz analog setting with a narrower, about 10 MHz
 digital filter. At 40 MSps on the tested board, the measured noise spectrum
@@ -73,21 +76,21 @@ For more detail, see:
 | Parameter | Current value |
 | --- | --- |
 | Hardware | COMFAST dongle `3574:6211`, or a board with MediaTek's generic ID `0e8d:7961`, with an MT7961 digital die and an MT7972 analog die |
-| Frequency tuning | 2156 to 2610 MHz, or 2190 to 2610 MHz on generic-ID boards, and 4500 to 6615 MHz, including live changes and band switches. A live change from 5 GHz into 6 GHz sometimes receives nothing although the call succeeds, see [changing frequency during capture](docs/mt7921.md#changing-frequency-during-capture). Sensitivity is unverified. Reception was checked from 5250 to 5815 MHz and from 6135 to 6615 MHz |
+| Frequency tuning | 2156 to 2610 MHz, or 2190 to 2610 MHz on generic-ID boards, and 4500 to 6200 MHz, including live changes and band switches. Sensitivity is unverified; 5 GHz reception was checked from 5250 to 5815 MHz |
 | Tuning step | Nominally 28.61 Hz, using the full 20-bit fraction. Requests are in whole hertz with no Wi-Fi channel restriction. The physical response to fine steps is still unmeasured |
-| Sample rate | 10, 20, 40 or 80 MSps complex. The default is 40 MSps |
-| Sampled bandwidth | A span equal to the sample rate, with nominal analog and digital settings for that span. The 10 MSps rate uses the 20 MHz analog setting with a narrower digital filter. See [filter characteristics](docs/mt7921.md#filtering) for rolloff and aliasing limits |
-| Sample resolution | Signed 14-bit I and Q, from −8192 to 8191 |
-| Receive channels | One (chain 0) |
+| Sample rate | 10, 20, 40 or 80 MSps complex, and 5, 2.5, 1.25 or 0.625 MSps decimated on the host from 10 MSps with half-band filters, passband 80 percent of the span and stopband 92.8 dB down. The default is 40 MSps |
+| Sampled bandwidth | A span equal to the sample rate, with nominal analog and digital settings for that span, or a 40 MHz filter at 80 MSps and a 20 MHz one at 40 MSps. The 10 MSps rate uses the 20 MHz analog setting with a narrower digital filter. At 20 and 40 MSps the samples come after the chip's Wi-Fi channel filter by default, when the host takes USB bursts of 3 or more: signals outside the span fold in 40 dB or more down instead of 4, with a passband of ±8.3 and ±13.7 MHz (-3 dB). See [filter characteristics](docs/mt7921.md#filtering) and the [channel-filtered path](docs/mt7921.md#channel-filtered-path) |
+| Sample resolution | Signed 14-bit I and Q, from −8192 to 8191. The decimated rates keep two more bits, from −32768 to 32767 |
+| Receive channels | Chain 0 or chain 1, each with its own antenna connector, or the stronger of the two chosen automatically; or both at once, sampled together from one LO, at 20 or 40 MSps a chain (`birriasdr_read_async_multi`, 320 MB/s) |
 | Transmit | None, receive only |
-| Gain | Raw codes for LNA 0 to 5, filter stage 0 to 8 and digital 0 to 12. 5 GHz needs LNA 4 or 5. Not calibrated in dB |
+| Gain | Calibrated in whole dB from a measured table: 0 to 59 dB at 2.4 GHz and 0 to 53 dB at 5 GHz, within about 1 dB on two boards and both receive chains. Raw codes for LNA 0 to 5, filter stage 0 to 13 and digital 0 to 12 stay available |
 | Live gain changes | Supported without restarting capture, with a brief settling transient |
-| Automatic gain | Manual overrides can be released. Full AGC control is not implemented |
-| Frequency accuracy | Uncalibrated, with no ppm correction |
+| Automatic gain | The library's AGC keeps the level between about -30 and -12 dBFS using the measured gain table, LNA first. Releasing the overrides to the chip instead stays available |
+| Frequency accuracy | Uncalibrated. A ppm correction for the reference crystal can be set; the sample clock keeps its error |
 | Reference clock | On-board 40 MHz crystal |
-| Host interface | Bulk transfers over USB 3.0 at about 80 MB/s at 10 MSps, 161 MB/s at 20 and 40 MSps and 322 MB/s at 80 MSps |
+| Host interface | Bulk transfers over USB 3.0 at about 81 MB/s at 10 MSps, 162 MB/s at 20 and 40 MSps and 325 MB/s at 80 MSps; 325 MB/s for the channel-filtered path and two chains |
 | Output format | Interleaved signed 16-bit I and Q (`cs16`). Buffers from the API are native-endian, and recorder files are little-endian |
-| Firmware | Original 1,632-byte RAM program. No vendor firmware and nothing flashed |
+| Firmware | Original 1,664-byte RAM program. No vendor firmware and nothing flashed |
 | Host platforms | Linux, tested on a Raspberry Pi 5, and macOS, tested on an Apple Silicon Mac |
 
 ## Proof of concept
@@ -127,13 +130,15 @@ The last command records eight million complex samples from device 0 with fixed
 manual gain codes (LNA 2, filter stage 8, digital 0). Leave out `manual` to
 release the gain overrides, and leave out the sample count to record until you
 press Ctrl-C. The file holds little-endian signed 16-bit **I, Q** pairs, with
-each component between −8192 and 8191. The recorder applies no averaging or
-decimation, and it refuses to overwrite an existing file. Always check the exit
+each component between −8192 and 8191, or −32768 and 32767 at the decimated
+rates. At the native rates there is no averaging or decimation, and the
+recorder refuses to overwrite an existing file. Always check the exit
 status. An error means the capture is incomplete or its continuity could not be
 confirmed, even if the file contains samples.
 
 To use another sample rate, pass `--rate` with 10000000, 20000000, 40000000 or
-80000000. The span equals the rate:
+80000000, or a decimated 5000000, 2500000, 1250000 or 625000. The span equals
+the rate:
 
 ```sh
 ./build/birria_rx --rate 20000000 narrow.cs16 4000000 manual
@@ -208,8 +213,9 @@ birriasdr_close(dev);
 
 This outline skips error handling, so check every return value as the example
 does. Frequencies are 64-bit values. The 2.4 and 5 GHz bands are separate, so
-`birriasdr_get_tuning_band` lists each contiguous band. The raw gain codes are
-separate from the calibrated dB gain API, which is reserved for later.
+`birriasdr_get_tuning_band` lists each contiguous band. In manual mode,
+`birriasdr_set_tuner_gain` sets a total in tenths of a dB from the measured
+table, and `birriasdr_set_gain_codes` sets the raw codes.
 
 The `read_async` function blocks the calling thread while a dedicated
 background thread keeps USB transfers queued. Callbacks receive borrowed buffers

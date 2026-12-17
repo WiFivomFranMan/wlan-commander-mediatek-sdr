@@ -69,6 +69,57 @@
       }
     },
     {
+      "id": "mt7927-pcie-2g-est",
+      "capability_profile": "mt7927-pcie-gen3",
+      "chip": "mt7927",
+      "transport": "pcie-gen3",
+      "band_ghz": "2.4",
+      "status": "estimated",
+      "offset_db": -107.5,
+      "requires_gain_held": true,
+      "provenance": {
+        "reference_instrument": "Aaronia SPECTRAN V6 ECO (2f72:0064, RBW 156.25 kHz, reflevel -30 dBm)",
+        "measured_date": "2026-12-17",
+        "unit_id": "mt7927-pcie-gen3-arm64",
+        "evidence": "evidence/mt7927-aaronia-cal-2026-12-17.md",
+        "notes": "Side-by-side 2442 MHz passband calibration vs Aaronia SPECTRAN V6 ECO; status remains 'estimated' (NOT LEVELS_DBM_CAL) because MT7927 supports_gain_hold is false and chip AGC pumps during loud bursts."
+      }
+    },
+    {
+      "id": "mt7927-pcie-5g-est",
+      "capability_profile": "mt7927-pcie-gen3",
+      "chip": "mt7927",
+      "transport": "pcie-gen3",
+      "band_ghz": "5",
+      "status": "estimated",
+      "offset_db": -116.3,
+      "requires_gain_held": true,
+      "provenance": {
+        "reference_instrument": "Aaronia SPECTRAN V6 ECO (2f72:0064, RBW 156.25 kHz, reflevel -30 dBm)",
+        "measured_date": "2026-12-17",
+        "unit_id": "mt7927-pcie-gen3-arm64",
+        "evidence": "evidence/mt7927-aaronia-cal-2026-12-17.md",
+        "notes": "Mean 5 GHz 160 MHz offset across 5250/5570/5775 MHz (-116.2, -115.5, -117.1 dB); status remains 'estimated' (NOT LEVELS_DBM_CAL) because MT7927 supports_gain_hold is false and chip AGC pumps during loud bursts."
+      }
+    },
+    {
+      "id": "mt7927-pcie-6g-est",
+      "capability_profile": "mt7927-pcie-gen3",
+      "chip": "mt7927",
+      "transport": "pcie-gen3",
+      "band_ghz": "6",
+      "status": "estimated",
+      "offset_db": -115.3,
+      "requires_gain_held": true,
+      "provenance": {
+        "reference_instrument": "Aaronia SPECTRAN V6 ECO (2f72:0064, RBW 156.25 kHz, reflevel -30 dBm)",
+        "measured_date": "2026-12-17",
+        "unit_id": "mt7927-pcie-gen3-arm64",
+        "evidence": "evidence/mt7927-aaronia-cal-2026-12-17.md",
+        "notes": "Mean 6 GHz 160 MHz offset across 6025..6985 MHz (-119.1 to -110.1 dB per-center slope; 320 MHz 2048-pt FFT mean is -111.3 dB); status remains 'estimated' (NOT LEVELS_DBM_CAL) because MT7927 supports_gain_hold is false and chip AGC pumps during loud bursts."
+      }
+    },
+    {
       "id": "mt7996-w1700k-all",
       "capability_profile": "mt7996-w1700k-pcie-ondevice",
       "chip": "mt7996",

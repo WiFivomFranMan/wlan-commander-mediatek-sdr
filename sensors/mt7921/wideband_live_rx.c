@@ -8,6 +8,7 @@
  * in 6 hops = 24 channels), and writes a live-flushed Radiotap PCAP.
  */
 #include "birriasdr.h"
+#include "usb_stream.h"
 #include "chips/mt7921.h"
 #include "wc_mux_v2.h"
 #include "wideband_ofdm_core.h"
@@ -42,7 +43,12 @@ typedef struct {
     bool spectrum_only;
     bool mux_v2;
     uint32_t chunk_samples;
-    int gain_level; /* 0=released, 1=low, 2=high */
+    int gain_level; /* 0=released/auto, 1=low, 2=high */
+    int lpf_override; /* -1=default by gain_level, else 0..13 */
+    bool use_host_agc;
+    int channel_filter; /* 1=channel-filtered 0x14 when supported, 0=stock 0x13 */
+    unsigned channels_mask; /* 1=ch0, 2=ch1, 3=dual coherent chains */
+    uint32_t full_scale; /* 8192 native or 32768 decimated/halfband */
     uint64_t mux_hop_seq;
 
     /* Ring buffer between USB RX callback and DSP worker */
@@ -63,6 +69,7 @@ typedef struct {
     atomic_uint dropped_chunks;
     atomic_uint recoveries;
     atomic_uint hops;
+    atomic_ullong chain1_samples;
     double start_epoch;
 
     pcap_writer_t pw;
@@ -101,11 +108,8 @@ static void on_recovery(const struct birriasdr_recovery_event *ev, void *arg)
             (unsigned long long)ev->next_sample);
 }
 
-static void on_iq_samples(const int16_t *iq, uint32_t count,
-                          uint64_t first_sample, void *arg)
+static void enqueue_iq_samples(live_ctx_t *ctx, const int16_t *iq, uint32_t count)
 {
-    (void)first_sample;
-    live_ctx_t *ctx = (live_ctx_t *)arg;
     if (atomic_load(&ctx->stop) || atomic_load(&g_sigint)) {
         birriasdr_cancel_async(ctx->dev);
         return;
@@ -142,9 +146,16 @@ static void on_iq_samples(const int16_t *iq, uint32_t count,
         uint32_t target_chunk = ctx->chunk_samples ? ctx->chunk_samples : CHUNK_SAMPLES;
         uint32_t space = target_chunk - ctx->fill_pos;
         uint32_t take = (count - offset < space) ? (count - offset) : space;
-        memcpy(slot->iq + (size_t)ctx->fill_pos * 2,
-               iq + (size_t)offset * 2,
-               (size_t)take * 4);
+        int16_t *dst = slot->iq + (size_t)ctx->fill_pos * 2;
+        const int16_t *src = iq + (size_t)offset * 2;
+        if (ctx->full_scale >= 32768u) {
+            /* Scale 16-bit halfband output (full scale 32768) to 14-bit decoder scale (8192). */
+            for (size_t k = 0; k < (size_t)take * 2; ++k) {
+                dst[k] = (int16_t)(src[k] >> 2);
+            }
+        } else {
+            memcpy(dst, src, (size_t)take * 4);
+        }
         ctx->fill_pos += take;
         offset += take;
 
@@ -160,6 +171,25 @@ static void on_iq_samples(const int16_t *iq, uint32_t count,
             ctx->fill_pos = 0;
         }
     }
+}
+
+static void on_iq_samples(const int16_t *iq, uint32_t count,
+                          uint64_t first_sample, void *arg)
+{
+    (void)first_sample;
+    enqueue_iq_samples((live_ctx_t *)arg, iq, count);
+}
+
+static void on_iq_multi(const int16_t *const *iq, unsigned channels,
+                        uint32_t count, uint64_t first_sample, void *arg)
+{
+    (void)first_sample;
+    live_ctx_t *ctx = (live_ctx_t *)arg;
+    if (!iq || channels < 1 || !iq[0]) return;
+    if (channels >= 2 && iq[1]) {
+        atomic_fetch_add(&ctx->chain1_samples, count);
+    }
+    enqueue_iq_samples(ctx, iq[0], count);
 }
 
 typedef struct {
@@ -204,7 +234,7 @@ static void *extract_worker(void *arg)
     return NULL;
 }
 
-static struct birriasdr_gain gain_for_band(int gain_level, uint16_t mhz);
+static struct birriasdr_gain gain_for_band(int gain_level, int lpf_override, uint16_t mhz);
 
 static void emit_mt7921_mux_v2_hello(live_ctx_t *ctx)
 {
@@ -238,7 +268,7 @@ static void emit_mt7921_mux_v2_hello(live_ctx_t *ctx)
 static void emit_mt7921_mux_v2_hop_meta(live_ctx_t *ctx, double epoch_sec, uint16_t center_mhz)
 {
     struct birriasdr_gain g = (ctx->gain_level > 0)
-        ? gain_for_band(ctx->gain_level, center_mhz)
+        ? gain_for_band(ctx->gain_level, ctx->lpf_override, center_mhz)
         : (struct birriasdr_gain){0, 0, 0};
     uint64_t ts_us = (uint64_t)(epoch_sec * 1e6);
 
@@ -544,13 +574,20 @@ static void *dsp_worker_main(void *arg)
     return NULL;
 }
 
-static struct birriasdr_gain gain_for_band(int gain_level, uint16_t mhz)
+static struct birriasdr_gain gain_for_band(int gain_level, int lpf_override, uint16_t mhz)
 {
-    if (gain_level >= 2) {
-        /* MT7972 LNA range is 0..5; 5/6 GHz needs LNA=5 for full sensitivity, 2.4 GHz uses LNA=2 to avoid overload */
-        return (mhz >= 4500) ? (struct birriasdr_gain){5, 8, 0} : (struct birriasdr_gain){2, 8, 0};
+    uint8_t lpf;
+    if (lpf_override >= 0) {
+        lpf = (uint8_t)(lpf_override > 13 ? 13 : lpf_override);
+    } else {
+        lpf = (gain_level >= 2) ? 8u : 4u;
     }
-    return (mhz >= 4500) ? (struct birriasdr_gain){3, 4, 0} : (struct birriasdr_gain){1, 4, 0};
+    if (gain_level >= 2) {
+        /* MT7972 LNA range is 0..5, LPF range is 0..13 (codes 9..13 add +13 dB / ~6 dB lower NF).
+         * 5/6 GHz needs LNA=5 for full sensitivity, 2.4 GHz uses LNA=2 by default to avoid overload. */
+        return (mhz >= 4500) ? (struct birriasdr_gain){5, lpf, 0} : (struct birriasdr_gain){2, lpf, 0};
+    }
+    return (mhz >= 4500) ? (struct birriasdr_gain){3, lpf, 0} : (struct birriasdr_gain){1, lpf, 0};
 }
 
 static void *control_thread_main(void *arg)
@@ -581,7 +618,7 @@ static void *control_thread_main(void *arg)
             if (rc == 0) {
                 bool next_high = (next_mhz >= 4500);
                 if (ctx->gain_level > 0 && next_high != cur_high_band) {
-                    struct birriasdr_gain g = gain_for_band(ctx->gain_level, next_mhz);
+                    struct birriasdr_gain g = gain_for_band(ctx->gain_level, ctx->lpf_override, next_mhz);
                     (void)birriasdr_set_gain_codes(ctx->dev, &g);
                     cur_high_band = next_high;
                 }
@@ -633,6 +670,10 @@ int main(int argc, char **argv)
     ctx.dwell_ms = 120;
     ctx.duration_sec = 5.0;
     ctx.verbose = true;
+    ctx.lpf_override = -1;
+    ctx.channel_filter = 1;
+    ctx.channels_mask = 1;
+    ctx.full_scale = 8192;
     const char *gain_mode = "high";
     const char *pcap_path = NULL;
     const char *spec_path = NULL;
@@ -652,6 +693,21 @@ int main(int argc, char **argv)
             ctx.duration_sec = atof(argv[++i]);
         } else if (!strcmp(argv[i], "--gain") && i + 1 < argc) {
             gain_mode = argv[++i];
+        } else if (!strcmp(argv[i], "--lpf") && i + 1 < argc) {
+            ctx.lpf_override = atoi(argv[++i]);
+            if (ctx.lpf_override < 0 || ctx.lpf_override > 13) {
+                fprintf(stderr, "Invalid --lpf %d (expected 0..13)\n", ctx.lpf_override);
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--channel-filter") && i + 1 < argc) {
+            ctx.channel_filter = atoi(argv[++i]) ? 1 : 0;
+        } else if (!strcmp(argv[i], "--channels") && i + 1 < argc) {
+            int mask = atoi(argv[++i]);
+            if (mask < 1 || mask > 3) {
+                fprintf(stderr, "Invalid --channels %d (expected 1, 2, or 3)\n", mask);
+                return 2;
+            }
+            ctx.channels_mask = (unsigned)mask;
         } else if (!strcmp(argv[i], "--squelch") && i + 1 < argc) {
             squelch_arg = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--pcap") && i + 1 < argc) {
@@ -672,7 +728,8 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr,
                     "Usage: %s [--centers 5210,5290,...] [--rate 160|80|40|20] [--dwell-ms 250]\n"
-                    "          [--duration 5] [--gain high|low|released] [--squelch N]\n"
+                    "          [--duration 5] [--gain high|high-nf|low|auto|released] [--lpf 0..13]\n"
+                    "          [--channel-filter 0|1] [--channels 1|2|3] [--squelch N]\n"
                     "          [--pcap OUT.pcap] [--spectrum OUT.jsonl] [--mux-stdout] [--mux-v2] [--mgmt-only] [--spectrum-only] [--quiet]\n",
                     argv[0]);
             return 2;
@@ -727,16 +784,35 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    ctx.gain_level = !strcmp(gain_mode, "released") ? 0 : (!strcmp(gain_mode, "high") ? 2 : 1);
+    if (!strcmp(gain_mode, "released")) {
+        ctx.gain_level = 0;
+        ctx.use_host_agc = false;
+    } else if (!strcmp(gain_mode, "auto")) {
+        ctx.gain_level = 0;
+        ctx.use_host_agc = true;
+    } else if (!strcmp(gain_mode, "high-nf")) {
+        ctx.gain_level = 2;
+        if (ctx.lpf_override < 0) ctx.lpf_override = 13;
+    } else if (!strcmp(gain_mode, "high")) {
+        ctx.gain_level = 2;
+    } else {
+        ctx.gain_level = 1;
+    }
     ctx.pw.apply_cal = (ctx.gain_level >= 2);
     rc = birriasdr_set_sample_rate(ctx.dev, (uint32_t)ctx.rate_msps * 1000000u);
+    if (!rc) rc = birriasdr_set_channel_filter(ctx.dev, ctx.channel_filter);
+    if (!rc) rc = birriasdr_set_channels(ctx.dev, ctx.channels_mask);
     if (!rc) rc = birriasdr_set_center_freq(ctx.dev, (uint64_t)ctx.centers[0] * UINT64_C(1000000));
     if (!rc) rc = birriasdr_set_tuner_gain_mode(ctx.dev, ctx.gain_level > 0);
+    if (!rc && ctx.gain_level == 0) {
+        rc = birriasdr_set_agc_mode(ctx.dev, ctx.use_host_agc ? 1 : 0);
+    }
     if (!rc && ctx.gain_level > 0) {
-        struct birriasdr_gain g = gain_for_band(ctx.gain_level, ctx.centers[0]);
+        struct birriasdr_gain g = gain_for_band(ctx.gain_level, ctx.lpf_override, ctx.centers[0]);
         rc = birriasdr_set_gain_codes(ctx.dev, &g);
     }
     if (!rc) rc = birriasdr_set_recovery(ctx.dev, 1, on_recovery, &ctx);
+    ctx.full_scale = birriasdr_get_full_scale(ctx.dev);
     if (rc) {
         fprintf(stderr, "Device config failed: %d (%s)\n", rc, birriasdr_strerror(rc));
         birriasdr_close(ctx.dev);
@@ -751,8 +827,11 @@ int main(int argc, char **argv)
     ctx.start_epoch = now_epoch_sec();
 
     FILE *log_fp = mux_stdout ? stderr : stdout;
-    fprintf(log_fp, "Live wideband 802.11a/g capture: %d MSps (%d x 20 MHz), %d center(s), dwell=%d ms, duration=%.1f s, gain=%s, squelch=%u\n",
+    unsigned usbfs_mb = bs_usbfs_memory_mb();
+    fprintf(log_fp, "Live wideband 802.11a/g capture: %d MSps (%d x 20 MHz), %d center(s), dwell=%d ms, duration=%.1f s, gain=%s (lpf=%d), ch_filter=%d (active=%d), channels=0x%x, fs=%u, usbfs=%uMiB (max_depth=%u), squelch=%u\n",
             ctx.rate_msps, ctx.M, ctx.n_centers, ctx.dwell_ms, ctx.duration_sec, gain_mode,
+            ctx.lpf_override, ctx.channel_filter, birriasdr_get_channel_filter_active(ctx.dev),
+            ctx.channels_mask, ctx.full_scale, usbfs_mb, bs_usb_depth_limit(usbfs_mb),
             (unsigned)squelch_arg);
 
     if (mux_stdout && ctx.mux_v2) {
@@ -763,13 +842,17 @@ int main(int argc, char **argv)
     pthread_create(&dsp_th, NULL, dsp_worker_main, &ctx);
     pthread_create(&ctrl_th, NULL, control_thread_main, &ctx);
 
-    int stream_rc = birriasdr_read_async(ctx.dev, on_iq_samples, &ctx, 0, 0);
+    int stream_rc = (ctx.channels_mask == 3)
+        ? birriasdr_read_async_multi(ctx.dev, on_iq_multi, &ctx, 0, 0)
+        : birriasdr_read_async(ctx.dev, on_iq_samples, &ctx, 0, 0);
     if (stream_rc == BIRRIASDR_ERROR_STATE && !atomic_load(&ctx.stop) && !atomic_load(&g_sigint)) {
         fprintf(stderr, "[recover] hardware in unexpected state (-12); issuing USB + WFSYS reset and retrying...\n");
         (void)bs_usb_recover(ctx.dev);
         (void)mt_reset(ctx.dev);
         usleep(150000);
-        stream_rc = birriasdr_read_async(ctx.dev, on_iq_samples, &ctx, 0, 0);
+        stream_rc = (ctx.channels_mask == 3)
+            ? birriasdr_read_async_multi(ctx.dev, on_iq_multi, &ctx, 0, 0)
+            : birriasdr_read_async(ctx.dev, on_iq_samples, &ctx, 0, 0);
     }
 
     atomic_store(&ctx.stop, true);
@@ -790,8 +873,9 @@ int main(int argc, char **argv)
     fprintf(log_fp, "\n=== Live Summary (%.2f s, stream_rc=%d, close_rc=%d, hops=%u, recoveries=%u, dropped_chunks=%u) ===\n",
             elapsed, stream_rc, close_rc,
             atomic_load(&ctx.hops), atomic_load(&ctx.recoveries), atomic_load(&ctx.dropped_chunks));
-    fprintf(log_fp, "Samples streamed: %llu (%.1f MB/s USB) | Spectrum frames: %u (%.2f kHz RBW) | Total CRC-valid frames: %u\n",
+    fprintf(log_fp, "Samples streamed: %llu (chain1=%llu, %.1f MB/s USB) | Spectrum frames: %u (%.2f kHz RBW) | Total CRC-valid frames: %u\n",
             (unsigned long long)stats.samples,
+            (unsigned long long)atomic_load(&ctx.chain1_samples),
             elapsed > 0 ? ((double)stats.samples * 4.0 / elapsed / 1e6) : 0.0,
             ctx.spec_frames, ((double)ctx.rate_msps * 1e3) / (double)SPEC_NFFT,
             ctx.total_ok);

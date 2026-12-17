@@ -2,10 +2,13 @@
 
 Standalone sensor C code under MIT and BSD-3-Clause-Clear licenses, imported from the
 separate sensor VM experiment. This contains no mobile app or packet-analysis engine code.
-The unmodified BirriaSDR snapshot comes from upstream `3b227724`; its notices and original IQ
-program assembly are retained. The separate lab's modified image is excluded: its 1808-byte
-payload did not match the retained assembly and failed the independent 1632-byte image test.
-Do not restore that payload without matching source, a reproducible build and physical QA.
+The BirriaSDR snapshot combines upstream `3b227724` with `flipperdevices/BirriaSDR`
+`flipper-devel` upgrades through `b94fed5` (`a70ef0d` LPF `9..13`, `b94fed5` channel-filtered
+mode `0x14` + 2-chain capture + `1.25 MHz` offset/halfband, `5e69edf`/`653e01a` 128-byte aligned
+headers & 128 KiB USB aggregates, `34b6ed3` `usbfs_memory_mb` depth clamping, `189e93f`
+4-completion wake, `7763861` host halfband decimation) plus the 6 GHz (`7125 MHz`) extension.
+Its notices and matching 1664-byte `firmware/iq_stream.S` source are retained and verified by
+`test_image()` (PDA LFSR checksum). The separate lab's unreleased 1808-byte image remains excluded.
 
 Build natively on a Linux build host (or macOS with Homebrew libusb), using native or ARM64 cross-compilers and libusb:
 

@@ -19,7 +19,7 @@ include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(LIBUSB REQUIRED_VARS LIBUSB_LIBRARY LIBUSB_INCLUDE_DIR)
 
 set(BIRRIASDR_SOURCES
-    src/device.c src/io.c src/usb.c src/usb_stream.c src/stream.c
+    src/device.c src/io.c src/usb.c src/usb_stream.c src/stream.c src/agc.c src/decimate.c
     src/chips/mt7921_boot.c src/chips/mt7921_rf.c src/chips/mt7921_tune.c src/chips/mt7921_gain.c
     src/chips/mt7921_capture.c src/chips/mt7921_filter.c src/chips/mt7921_frame.c src/chips/mt7925.c)
 add_library(birriasdr_objects OBJECT ${BIRRIASDR_SOURCES})
@@ -60,6 +60,16 @@ elseif(UNIX)
     set_target_properties(birria_udp PROPERTIES INSTALL_RPATH "$ORIGIN/${BIRRIA_BIN_TO_LIB}")
 endif()
 
+# Flipper One: burst patch and the scripts that take the onboard chip from Wi-Fi and give it back.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(birria_burst tools/flipper-one/birria_burst.c)
+    target_include_directories(birria_burst PRIVATE ${LIBUSB_INCLUDE_DIR})
+    target_link_libraries(birria_burst PRIVATE ${LIBUSB_LIBRARY})
+    install(TARGETS birria_burst RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(PROGRAMS tools/flipper-one/mt7921-sdr-hold tools/flipper-one/mt7921-sdr-release
+        DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
 if(BUILD_TESTING)
     add_executable(test_core tests/test_core.c $<TARGET_OBJECTS:birriasdr_objects>)
     target_include_directories(test_core PRIVATE include src ${LIBUSB_INCLUDE_DIR})
@@ -79,6 +89,12 @@ if(BUILD_TESTING)
     target_include_directories(test_filter PRIVATE include src ${LIBUSB_INCLUDE_DIR})
     target_link_libraries(test_filter PRIVATE Threads::Threads)
     add_test(NAME filter_configuration COMMAND test_filter)
+    add_executable(test_decimate tests/test_decimate.c src/decimate.c)
+    target_compile_features(test_decimate PRIVATE c_std_11)
+    target_compile_definitions(test_decimate PRIVATE _DEFAULT_SOURCE)
+    target_include_directories(test_decimate PRIVATE include src ${LIBUSB_INCLUDE_DIR})
+    target_link_libraries(test_decimate PRIVATE m)
+    add_test(NAME decimation COMMAND test_decimate)
     add_executable(test_live_gain tests/test_live_gain.c $<TARGET_OBJECTS:birriasdr_objects>)
     target_include_directories(test_live_gain PRIVATE include src ${LIBUSB_INCLUDE_DIR})
     target_link_libraries(test_live_gain PRIVATE ${LIBUSB_LIBRARY} Threads::Threads)
@@ -91,13 +107,15 @@ if(BUILD_TESTING)
         target_link_options(test_usb_stream PRIVATE -Wl,--wrap=malloc -Wl,--wrap=calloc)
     endif()
     add_test(NAME usb_lifecycle COMMAND test_usb_stream)
-    add_executable(test_stream tests/test_stream.c src/device.c src/stream.c src/io.c src/chips/mt7921_frame.c)
+    add_executable(test_stream tests/test_stream.c src/device.c src/stream.c src/agc.c src/decimate.c src/io.c
+                           src/chips/mt7921_frame.c)
     target_compile_features(test_stream PRIVATE c_std_11)
     target_compile_definitions(test_stream PRIVATE _POSIX_C_SOURCE=200809L)
     target_include_directories(test_stream PRIVATE include src ${LIBUSB_INCLUDE_DIR})
     target_link_libraries(test_stream PRIVATE Threads::Threads)
     add_test(NAME stream_lifecycle COMMAND test_stream)
-    add_executable(test_stream_rollover tests/test_stream_rollover.c src/device.c src/io.c src/chips/mt7921_frame.c)
+    add_executable(test_stream_rollover tests/test_stream_rollover.c src/device.c src/agc.c src/decimate.c
+                                    src/io.c src/chips/mt7921_frame.c)
     target_compile_features(test_stream_rollover PRIVATE c_std_11)
     target_compile_definitions(test_stream_rollover PRIVATE _POSIX_C_SOURCE=200809L)
     target_include_directories(test_stream_rollover PRIVATE include src ${LIBUSB_INCLUDE_DIR})

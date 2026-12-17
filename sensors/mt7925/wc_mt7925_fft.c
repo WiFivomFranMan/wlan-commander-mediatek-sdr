@@ -34,6 +34,10 @@
 #ifndef WC_BLE_SEPARATE_TU
 #include "wc_ble_demod.c"
 #endif
+#include "wc_csi_extract.h"
+#ifndef WC_CSI_SEPARATE_TU
+#include "wc_csi_extract.c"
+#endif
 
 #define NFFT 1024
 #define NFFT_MAX 2048
@@ -312,6 +316,7 @@ static uint64_t wall_us(void);
 static int write_all(int fd, const void *buf, size_t len);
 static int16_t to_tenths(float db);
 static float default_cal_db(uint16_t mhz);
+static float default_cal_db_rate(uint16_t mhz, uint16_t rate_msps);
 static int tune_freq(int freq_fd, uint16_t mhz);
 static int iface_exists(const char *name);
 static int tune_iw(const char *iface, uint16_t center_mhz, uint16_t span_mhz);
@@ -369,6 +374,7 @@ struct iq_pipe {
     int mux_v2;
     int iq_demod;
     int ble_demod;
+    int csi_mode;
     int overlap_dc;
     int mimo;
     int xspec;
@@ -384,6 +390,14 @@ struct iq_pipe {
     uint64_t total_iq_samples;
     uint64_t frames_decoded;
     uint64_t ble_decoded;
+    uint64_t csi_packets;
+    uint64_t csi_los;
+    uint64_t csi_nlos;
+    uint64_t csi_aoa_count;
+    double   csi_k_sum;
+    double   csi_tau_sum;
+    double   csi_aoa_sum;
+    double   csi_aoa_sq_sum;
     uint64_t raw_iq_bytes_saved;
     uint32_t max_chunk_samples;
     int bursts_sent;
@@ -625,6 +639,111 @@ static void on_ble_pkt(const wc_ble_pkt_t *pkt, void *user) {
     fputc('\n', stderr);
 }
 
+#define MAX_CSI_DWELL_SAMPLES 512u
+#define MAX_CSI_DWELL_PRINT   5u
+
+struct csi_dwell_ctx {
+    struct iq_pipe *pipe;
+    size_t total_pkts;
+    size_t los_cnt;
+    size_t nlos_cnt;
+    size_t n_stats;
+    size_t aoa_cnt;
+    float k_vals[MAX_CSI_DWELL_SAMPLES];
+    float tau_vals[MAX_CSI_DWELL_SAMPLES];
+    float snr_vals[MAX_CSI_DWELL_SAMPLES];
+    float aoa_vals[MAX_CSI_DWELL_SAMPLES];
+};
+
+static int cmp_float_asc(const void *a, const void *b) {
+    float fa = *(const float *)a;
+    float fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static void summarize_floats(float *arr, size_t n, float *out_med, float *out_mean, float *out_std) {
+    if (n == 0u) {
+        *out_med = 0.0f;
+        *out_mean = 0.0f;
+        if (out_std) *out_std = 0.0f;
+        return;
+    }
+    double sum = 0.0, sq = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        sum += (double)arr[i];
+        sq += (double)arr[i] * (double)arr[i];
+    }
+    double mean = sum / (double)n;
+    qsort(arr, n, sizeof(float), cmp_float_asc);
+    *out_med = (n & 1u) ? arr[n / 2u] : 0.5f * (arr[n / 2u - 1u] + arr[n / 2u]);
+    *out_mean = (float)mean;
+    if (out_std) {
+        double var = sq / (double)n - mean * mean;
+        *out_std = (var > 0.0) ? (float)sqrt(var) : 0.0f;
+    }
+}
+
+static void on_csi_report(const wc_csi_report_t *rep, void *user) {
+    struct csi_dwell_ctx *cc = (struct csi_dwell_ctx *)user;
+    cc->total_pkts++;
+    if (rep->is_los) cc->los_cnt++;
+    else cc->nlos_cnt++;
+
+    cc->pipe->csi_packets++;
+    if (rep->is_los) cc->pipe->csi_los++;
+    else cc->pipe->csi_nlos++;
+    cc->pipe->csi_k_sum += (double)rep->k_factor_db;
+    cc->pipe->csi_tau_sum += (double)rep->rms_delay_ns;
+    if (rep->has_aoa) {
+        cc->pipe->csi_aoa_count++;
+        cc->pipe->csi_aoa_sum += (double)rep->aoa_deg;
+        cc->pipe->csi_aoa_sq_sum += (double)rep->aoa_deg * (double)rep->aoa_deg;
+    }
+
+    if (cc->n_stats < MAX_CSI_DWELL_SAMPLES) {
+        size_t i = cc->n_stats++;
+        cc->k_vals[i] = rep->k_factor_db;
+        cc->tau_vals[i] = rep->rms_delay_ns;
+        cc->snr_vals[i] = rep->snr_db;
+    }
+    if (rep->has_aoa && cc->aoa_cnt < MAX_CSI_DWELL_SAMPLES) {
+        cc->aoa_vals[cc->aoa_cnt++] = rep->aoa_deg;
+    }
+
+    if (cc->total_pkts <= MAX_CSI_DWELL_PRINT) {
+        fprintf(stderr,
+                "CSI pkt[%zu] ch=%uMHz chains=%u rssi=%.1fdBm snr=%.1fdB los=%u k=%.1fdB tau=%.1fns direct=%.1fns",
+                cc->total_pkts, (unsigned)rep->channel_mhz, (unsigned)rep->num_chains,
+                rep->rssi_dbm, rep->snr_db, (unsigned)rep->is_los,
+                rep->k_factor_db, rep->rms_delay_ns, rep->direct_path_ns);
+        if (rep->has_aoa) {
+            fprintf(stderr, " aoa=%+.1fdeg conf=%.2f dphi=%+.2frad",
+                    rep->aoa_deg, rep->aoa_confidence, rep->inter_chain_phase_rad);
+        }
+        fputc('\n', stderr);
+    }
+}
+
+static void print_csi_dwell_summary(uint16_t cur_mhz, uint16_t rate_msps, struct csi_dwell_ctx *cc) {
+    if (cc->total_pkts == 0u) return;
+    float k_med = 0.0f, k_mean = 0.0f;
+    float t_med = 0.0f, t_mean = 0.0f;
+    float s_med = 0.0f, s_mean = 0.0f;
+    summarize_floats(cc->k_vals, cc->n_stats, &k_med, &k_mean, NULL);
+    summarize_floats(cc->tau_vals, cc->n_stats, &t_med, &t_mean, NULL);
+    summarize_floats(cc->snr_vals, cc->n_stats, &s_med, &s_mean, NULL);
+    fprintf(stderr,
+            "CSI dwell %uMHz@%uM: pkts=%zu (los=%zu nlos=%zu) | K med=%.1f mean=%.1f dB | tau_rms med=%.1f mean=%.1f ns | snr med=%.1f dB",
+            (unsigned)cur_mhz, (unsigned)rate_msps, cc->total_pkts, cc->los_cnt, cc->nlos_cnt,
+            k_med, k_mean, t_med, t_mean, s_med);
+    if (cc->aoa_cnt > 0u) {
+        float a_med = 0.0f, a_mean = 0.0f, a_std = 0.0f;
+        summarize_floats(cc->aoa_vals, cc->aoa_cnt, &a_med, &a_mean, &a_std);
+        fprintf(stderr, " | AoA(%zu) med=%+.1f std=%.1f deg", cc->aoa_cnt, a_med, a_std);
+    }
+    fputc('\n', stderr);
+}
+
 static int emit_mt7925_mux_v2_hello(int fd, uint16_t usable_span_mhz, int is_320_capable,
                                     const char *session_token, uint64_t *bytes_sent) {
     static const uint16_t kRates160[] = { 20u, 40u, 80u, 160u };
@@ -760,6 +879,21 @@ static void *iq_scan_worker(void *arg) {
     double last_stats = p->s0;
     wc_ofdm_ctx_t *demods[4] = { NULL, NULL, NULL, NULL };
     wc_ble_ctx_t *ble_demods[4] = { NULL, NULL, NULL, NULL };
+    wc_csi_ctx_t *csi_ctxs[4] = { NULL, NULL, NULL, NULL };
+    struct csi_dwell_ctx *csi_dwell = p->csi_mode
+        ? (struct csi_dwell_ctx *)malloc(sizeof(*csi_dwell)) : NULL;
+    if (p->csi_mode && !csi_dwell) {
+        free(blk_pwr);
+        free(avg_db);
+        free(last_max_db);
+        free(sc8_buf);
+        free(raw14_buf);
+        pthread_mutex_lock(&p->mu);
+        p->write_err = 1;
+        pthread_cond_signal(&p->cv_free);
+        pthread_mutex_unlock(&p->mu);
+        return NULL;
+    }
 
     const size_t pad_blks = 10u;   /* 32 us pre/post padding */
     const size_t merge_gap = 16u;  /* 51.2 us merge gap */
@@ -923,6 +1057,16 @@ static void *iq_scan_worker(void *arg) {
                 if (!demods[ridx]) demods[ridx] = wc_ofdm_create(slot_rate);
                 demod = demods[ridx];
             }
+            wc_csi_ctx_t *csi_ctx = NULL;
+            if (p->csi_mode && slot_rate <= 160u) {
+                int ridx = rate_slot_idx(slot_rate);
+                if (!csi_ctxs[ridx]) csi_ctxs[ridx] = wc_csi_create(slot_rate);
+                csi_ctx = csi_ctxs[ridx];
+            }
+            if (csi_dwell) {
+                memset(csi_dwell, 0, sizeof(*csi_dwell));
+                csi_dwell->pipe = p;
+            }
 
             size_t b = 0;
             while (b < n_blks && !write_err) {
@@ -938,6 +1082,14 @@ static void *iq_scan_worker(void *arg) {
 
                 size_t s0 = (b0 > pad_blks) ? (b0 - pad_blks) * blk_sz : 0;
                 size_t s1 = (last_hot + 1 + pad_blks < n_blks) ? (last_hot + 1 + pad_blks) * blk_sz : n_samp;
+                if (p->csi_mode && csi_ctx && csi_dwell) {
+                    uint64_t bts = cap_ts_us + (uint64_t)(s0 / slot_rate);
+                    const uint32_t *w0 = burst + s0 * word_stride;
+                    const uint32_t *w1 = slot_mimo ? (w0 + 1u) : NULL;
+                    wc_csi_process_dense14(csi_ctx, w0, w1, s1 - s0, word_stride,
+                                           mean_i0, mean_q0, mean_i1, mean_q1, 0,
+                                           bts, cur_mhz, hop_cal, on_csi_report, csi_dwell);
+                }
                 if (p->iq_demod && demod) {
                     struct demod_emit_ctx dctx;
                     dctx.pipe = p;
@@ -1025,6 +1177,9 @@ static void *iq_scan_worker(void *arg) {
                 }
                 p->bursts_sent++;
             }
+            if (p->csi_mode && csi_dwell) {
+                print_csi_dwell_summary(cur_mhz, slot_rate, csi_dwell);
+            }
         }
 
         if (p->ble_demod && !write_err && cur_mhz >= 2400u && cur_mhz <= 2500u && slot_rate <= 160u) {
@@ -1084,7 +1239,9 @@ static void *iq_scan_worker(void *arg) {
     for (int i = 0; i < 4; i++) {
         if (demods[i]) wc_ofdm_destroy(demods[i]);
         if (ble_demods[i]) wc_ble_destroy(ble_demods[i]);
+        if (csi_ctxs[i]) wc_csi_destroy(csi_ctxs[i]);
     }
+    free(csi_dwell);
     free(blk_pwr);
     free(avg_db);
     free(last_max_db);
@@ -1258,9 +1415,9 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
 
 static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, int dwell_ms, double dur,
                        uint16_t iq_rate_msps, int span_explicit, int mux, int mux_v2, int iq_demod,
-                       int ble_demod, int overlap_dc, int raw_db, int mimo, int xspec, uint8_t iq_fmt,
-                       enum win_kind wk, float cal_offset, float squelch_db, const char *iface,
-                       const char *session_token) {
+                       int ble_demod, int csi_mode, int overlap_dc, int raw_db, int mimo, int xspec,
+                       uint8_t iq_fmt, enum win_kind wk, float cal_offset, float squelch_db,
+                       const char *iface, const char *session_token) {
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq_burst", O_RDONLY);
     if (fd < 0) { perror("open /sys/kernel/debug/wc_mt7925_sdr/iq_burst"); return 1; }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -1335,6 +1492,7 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     pipe.mux_v2 = mux_v2;
     pipe.iq_demod = iq_demod;
     pipe.ble_demod = ble_demod;
+    pipe.csi_mode = csi_mode;
     pipe.overlap_dc = overlap_dc;
     pipe.mimo = want_mimo;
     pipe.xspec = xspec;
@@ -1417,7 +1575,7 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
             pthread_mutex_lock(&pipe.mu);
             /* In demod modes, avoid overlapping high-rate DMA with heavy DSP DRAM traffic. */
             while ((pipe.slots[pipe.prod_idx].ready ||
-                    ((iq_demod || ble_demod) && pipe.slots[pipe.prod_idx ^ 1].ready)) &&
+                    ((iq_demod || ble_demod || csi_mode) && pipe.slots[pipe.prod_idx ^ 1].ready)) &&
                    !pipe.write_err) {
                 pthread_cond_wait(&pipe.cv_free, &pipe.mu);
             }
@@ -1494,6 +1652,24 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     if (ble_demod) {
         fprintf(stderr, "%s ble-demod: %llu CRC-verified BLE advertising packets decoded\n",
                 chip_tag, (unsigned long long)pipe.ble_decoded);
+    }
+    if (csi_mode) {
+        double k_avg = pipe.csi_packets ? (pipe.csi_k_sum / (double)pipe.csi_packets) : 0.0;
+        double tau_avg = pipe.csi_packets ? (pipe.csi_tau_sum / (double)pipe.csi_packets) : 0.0;
+        fprintf(stderr, "%s csi%s: pkts=%llu (los=%llu nlos=%llu) | mean_K=%.1f dB | mean_tau=%.1f ns",
+                chip_tag, want_mimo ? "-mimo" : "",
+                (unsigned long long)pipe.csi_packets,
+                (unsigned long long)pipe.csi_los,
+                (unsigned long long)pipe.csi_nlos,
+                k_avg, tau_avg);
+        if (pipe.csi_aoa_count > 0u) {
+            double am = pipe.csi_aoa_sum / (double)pipe.csi_aoa_count;
+            double av = (pipe.csi_aoa_sq_sum / (double)pipe.csi_aoa_count) - am * am;
+            double astd = (av > 0.0) ? sqrt(av) : 0.0;
+            fprintf(stderr, " | AoA(%llu) mean=%+.1f std=%.1f deg",
+                    (unsigned long long)pipe.csi_aoa_count, am, astd);
+        }
+        fputc('\n', stderr);
     }
 
     set_burst_param("wc_burst_mimo", 0u);
@@ -1731,6 +1907,10 @@ static int selftest(void) {
         free(s_max);
     }
 
+    /* Verify calibration lookup tables return valid finite dB offsets */
+    if (!isfinite(default_cal_db(2442)) || !isfinite(default_cal_db(5250)) ||
+        !isfinite(default_cal_db_rate(6425, 320))) return 34;
+
     puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, windows hann/bh/flattop, invalid samples, DC notch, overlap-DC, BLE 2G plan, xspec, Sc8 BFP, squelch, sweeps)");
     return 0;
 }
@@ -1765,11 +1945,29 @@ static int16_t to_tenths(float db) {
     return (int16_t)lrintf(scaled);
 }
 
+struct cal_entry {
+    uint16_t mhz;
+    float cal_db;
+};
+
+static float interp_cal_table(const struct cal_entry *tbl, int n, uint16_t mhz) {
+    if (mhz <= tbl[0].mhz) return tbl[0].cal_db;
+    if (mhz >= tbl[n - 1].mhz) return tbl[n - 1].cal_db;
+    for (int i = 0; i + 1 < n; i++) {
+        if (mhz >= tbl[i].mhz && mhz <= tbl[i + 1].mhz) {
+            float t = (float)(mhz - tbl[i].mhz) / (float)(tbl[i + 1].mhz - tbl[i].mhz);
+            return tbl[i].cal_db + t * (tbl[i + 1].cal_db - tbl[i].cal_db);
+        }
+    }
+    return tbl[n - 1].cal_db;
+}
+
 /* Per-hop estimated dBm calibration (156.25 kHz RBW), referenced against an
- * Aaronia SPECTRAN V6 ECO across all 11 tri-band 160 MHz centers so 2.4, 5,
- * and 6 GHz share one flat noise floor (~-98 dBm) with no band-to-band steps. */
-static float default_cal_db(uint16_t mhz) {
-    static const struct { uint16_t mhz; float cal_db; } kCal[] = {
+ * Aaronia SPECTRAN V6 ECO across all 11 tri-band 160 MHz centers (plus the
+ * four 6 GHz 320 MHz centers on MT7927). MT7927 lacks gain-hold so status
+ * remains estimated in spec/calibration.json. */
+static float default_cal_db_rate(uint16_t mhz, uint16_t rate_msps) {
+    static const struct cal_entry kCalMt7925[] = {
         { 2442, -88.3f },
         { 5250, -94.5f },
         { 5570, -96.5f },
@@ -1782,16 +1980,39 @@ static float default_cal_db(uint16_t mhz) {
         { 6825, -97.8f },
         { 6985, -97.5f },
     };
-    const int n = (int)(sizeof(kCal) / sizeof(kCal[0]));
-    if (mhz <= kCal[0].mhz) return kCal[0].cal_db;
-    if (mhz >= kCal[n - 1].mhz) return kCal[n - 1].cal_db;
-    for (int i = 0; i + 1 < n; i++) {
-        if (mhz >= kCal[i].mhz && mhz <= kCal[i + 1].mhz) {
-            float t = (float)(mhz - kCal[i].mhz) / (float)(kCal[i + 1].mhz - kCal[i].mhz);
-            return kCal[i].cal_db + t * (kCal[i + 1].cal_db - kCal[i].cal_db);
+    static const struct cal_entry kCalMt7927[] = {
+        { 2442, -107.5f },
+        { 5250, -116.2f },
+        { 5570, -115.5f },
+        { 5775, -117.1f },
+        { 6025, -116.5f },
+        { 6185, -119.1f },
+        { 6345, -118.0f },
+        { 6505, -117.4f },
+        { 6665, -114.1f },
+        { 6825, -111.8f },
+        { 6985, -110.1f },
+    };
+    static const struct cal_entry kCalMt7927_320[] = {
+        { 6105, -115.0f },
+        { 6425, -113.4f },
+        { 6745, -108.9f },
+        { 6905, -108.1f },
+    };
+    if (detect_is_mt7927()) {
+        if (rate_msps >= 320u && mhz >= 5925u) {
+            return interp_cal_table(kCalMt7927_320,
+                                    (int)(sizeof(kCalMt7927_320) / sizeof(kCalMt7927_320[0])), mhz);
         }
+        return interp_cal_table(kCalMt7927,
+                                (int)(sizeof(kCalMt7927) / sizeof(kCalMt7927[0])), mhz);
     }
-    return -101.0f;
+    return interp_cal_table(kCalMt7925,
+                            (int)(sizeof(kCalMt7925) / sizeof(kCalMt7925[0])), mhz);
+}
+
+static float default_cal_db(uint16_t mhz) {
+    return default_cal_db_rate(mhz, 160u);
 }
 
 #include <sys/wait.h>
@@ -1924,6 +2145,7 @@ int main(int argc, char **argv) {
     int iq_scan = 0;
     int iq_demod = 0;
     int ble_demod = 0;
+    int csi_mode = 0;
     int overlap_dc = 0;
     int mimo = 0;
     int xspec = 0;
@@ -1949,6 +2171,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--iq-scan")) iq_scan = 1;
         else if (!strcmp(argv[i], "--iq-demod")) { iq_scan = 1; iq_demod = 1; }
         else if (!strcmp(argv[i], "--ble-demod")) { iq_scan = 1; ble_demod = 1; }
+        else if (!strcmp(argv[i], "--csi")) { iq_scan = 1; csi_mode = 1; }
         else if (!strcmp(argv[i], "--overlap-dc")) overlap_dc = 1;
         else if (!strcmp(argv[i], "--mimo")) { mimo = 1; iq_scan = 1; }
         else if (!strcmp(argv[i], "--xspec")) { xspec = 1; iq_scan = 1; }
@@ -2026,8 +2249,8 @@ int main(int argc, char **argv) {
                            (span_mhz == 80) ? 80u :
                            (span_mhz >= 160) ? 160u : 40u;
         return run_iq_scan(hops, n_hops, is_preset_sweep, dwell_ms, dur, iq_rate, span_explicit,
-                           mux, mux_v2, iq_demod, ble_demod, overlap_dc, raw_db, mimo, xspec, iq_fmt, wk,
-                           cal_offset, squelch_db, iface, session_token);
+                           mux, mux_v2, iq_demod, ble_demod, csi_mode, overlap_dc, raw_db, mimo, xspec,
+                           iq_fmt, wk, cal_offset, squelch_db, iface, session_token);
     }
 
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq", O_RDONLY);
@@ -2107,7 +2330,7 @@ int main(int argc, char **argv) {
         uint64_t hop_ts_us = wall_us();
         float hop_cal = cal_offset;
         if (isnan(hop_cal)) {
-            hop_cal = raw_db ? 0.0f : default_cal_db(cur_mhz);
+            hop_cal = raw_db ? 0.0f : default_cal_db_rate(cur_mhz, report_rate_msps);
         }
         if (n_hops > 1) {
             uint16_t hop_span = (cur_mhz >= 5925 && report_rate_msps >= 320) ? 320 : 160;

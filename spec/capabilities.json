@@ -140,10 +140,10 @@
       ],
       "gain_control": {
         "supports_gain_hold": true,
-        "supports_lpf_override": false,
+        "supports_lpf_override": true,
         "register_restore_verified": true
       },
-      "notes": "2.4 GHz via BirriaSDR open NDS32 producer. 5/6 GHz OEM/raw80 patch is excluded from this kit until upstream GPL-3 source questions are resolved.",
+      "notes": "2.4/5/6 GHz via BirriaSDR open NDS32 producer (flipper-devel b94fed5 + 6 GHz extension): LPF gain 0..13 (59 dB 2.4G / 53 dB 5G), channel-filtered mode 0x14 + 2-chain coherent 20/40 Msps (1.25 MHz offset + 27-tap halfband), and 128-byte/128 KiB USB aggregates. Live RF verification of the b94fed5 upgrades awaits physical card attachment. 5/6 GHz OEM/raw80 patch remains excluded.",
       "on_device_demod": true,
       "evidence": null
     },
@@ -161,10 +161,10 @@
       ],
       "gain_control": {
         "supports_gain_hold": true,
-        "supports_lpf_override": false,
+        "supports_lpf_override": true,
         "register_restore_verified": false
       },
-      "notes": "USB 2 sustained throughput and board qualification require separate physical measurement.",
+      "notes": "USB 2 sustained throughput, usbfs_memory_mb queue clamping, and board qualification require separate physical measurement.",
       "on_device_demod": true,
       "evidence": null
     },

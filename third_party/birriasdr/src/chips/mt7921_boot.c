@@ -44,6 +44,7 @@
  * alone is insufficient. See docs/mt7921.md and mt7921_capture.c for the
  * handoff contract and mt7921_frame.c for the resulting event format.
  */
+#include <stdlib.h>
 #include "mt7921.h"
 #include "mt7921_image.h"
 #include <fcntl.h>
@@ -290,10 +291,24 @@ static int prepare_once(birriasdr_dev_t *dev, uint32_t packets)
     BS_TRY(mt_configure_rf(dev));
     dev->stats.stage = BIRRIASDR_STAGE_GAIN;
     BS_TRY(mt_apply_gain(dev));
-    BS_TRY(bs_update32(dev, BS_MMIO, 0x74000018, 0xffff, (1u << 21) | (32u << 8) | 100));
+    /* Aggregate up to 128 KiB: sixteen 8,320-byte events, 133,120 bytes, so the
+     * host handles a quarter of the transfers 32 KiB needed. 128 cost the least
+     * CPU of 56, 64, 128 and 255; the packet limit caps an aggregate at 30
+     * events. With 48-byte headers an aggregate past about 44.6 KiB wrote
+     * 128-byte lines eight bytes late. */
+    BS_TRY(bs_update32(dev, BS_MMIO, 0x74000018, 0xffff, (1u << 21) | (128u << 8) | 100));
     BS_TRY(bs_update32(dev, BS_MMIO, 0x7400000c, 0xff, 30));
     dev->stats.stage = BIRRIASDR_STAGE_RF;
-    return mt_configure_filter(dev);
+    BS_TRY(mt_configure_filter(dev));
+    /* Endpoint 4's SuperSpeed burst: the device's setting, else BIRRIA_BURST's. The
+     * ROM sets 1 on every enumeration; the host only uses more if the descriptor
+     * was patched to advertise it. */
+    unsigned burst = dev->usb_burst;
+    if (!burst && getenv("BIRRIA_BURST"))
+        burst = strtoul(getenv("BIRRIA_BURST"), NULL, 0) & 0xf;
+    if (burst)
+        BS_TRY(bs_update32(dev, BS_UHW, 0x74011144, 0xf, burst));
+    return 0;
 }
 
 /* Retry a transient startup failure once, from a complete USB/WFSYS reset.

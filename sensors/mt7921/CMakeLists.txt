@@ -34,6 +34,14 @@ target_include_directories(test_cross_decoder PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/../common")
 target_link_libraries(test_cross_decoder PRIVATE Threads::Threads m)
 
+add_executable(test_mt7921_rf_upgrade test_mt7921_rf_upgrade.c $<TARGET_OBJECTS:birriasdr_objects>)
+target_compile_features(test_mt7921_rf_upgrade PRIVATE c_std_11)
+target_compile_options(test_mt7921_rf_upgrade PRIVATE -O3 -Wall -Wextra -Wpedantic -Werror)
+target_compile_definitions(test_mt7921_rf_upgrade PRIVATE _POSIX_C_SOURCE=200809L _DEFAULT_SOURCE)
+target_include_directories(test_mt7921_rf_upgrade PRIVATE "${BIRRIASDR_DIR}/include" "${BIRRIASDR_DIR}/src" ${LIBUSB_INCLUDE_DIR})
+target_link_libraries(test_mt7921_rf_upgrade PRIVATE ${LIBUSB_LIBRARY} Threads::Threads m)
+
 add_test(NAME ofdm_multi_channel COMMAND wc-wideband-offline --selftest)
 add_test(NAME wc_mux_v2 COMMAND test_wc_mux_v2)
 add_test(NAME cross_decoder COMMAND test_cross_decoder)
+add_test(NAME mt7921_rf_upgrade COMMAND test_mt7921_rf_upgrade)

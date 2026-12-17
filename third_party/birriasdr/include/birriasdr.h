@@ -50,7 +50,9 @@ enum birriasdr_capability {
     BIRRIASDR_CAP_CALIBRATION = 1u << 6,
     BIRRIASDR_CAP_LIVE_GAIN = 1u << 7,
     BIRRIASDR_CAP_TUNING = 1u << 8,
-    BIRRIASDR_CAP_LIVE_TUNING = 1u << 9
+    BIRRIASDR_CAP_LIVE_TUNING = 1u << 9,
+    BIRRIASDR_CAP_FREQ_CORRECTION = 1u << 10,
+    BIRRIASDR_CAP_CHANNEL_FILTER = 1u << 11
 };
 
 /** Discovery includes recognized but unimplemented devices (capabilities=0).
@@ -68,8 +70,18 @@ struct birriasdr_device_info {
 /** Raw hardware indices, deliberately distinct from calibrated gain in dB. */
 struct birriasdr_gain {
     uint8_t lna;       /**< MT7972 range 0..5; 5 GHz needs 4..5 for full sensitivity. */
-    uint8_t lpf;       /**< Filter-stage gain 0..8; does not select bandwidth. */
+    uint8_t lpf;       /**< Filter-stage gain 0..13; does not select bandwidth. */
     uint8_t digital;   /**< Digital gain code 0..12. */
+};
+
+/** Measured gain of every raw index of each stage for one band, in tenths of a dB
+ * relative to index 0. Stages add: the gain of a code set is lna + lpf + digital.
+ */
+struct birriasdr_gain_table {
+    int16_t lna[8];
+    int16_t lpf[16];
+    int16_t digital[16];
+    uint8_t lna_count, lpf_count, digital_count;
 };
 
 /** Last hardware operation reached; useful when a read fails before samples arrive. */
@@ -104,12 +116,15 @@ struct birriasdr_stream_stats {
     int reset_error;
 };
 
-/** Samples are interleaved native-endian int16_t I,Q in [-8192,8191].
+/** Samples are interleaved native-endian int16_t I,Q in [-8192,8191] at the
+ * native rates, and in [-32768,32767] at the decimated ones, as
+ * birriasdr_get_full_scale() reports.
  * count and first_sample count COMPLEX samples, not scalar components/bytes.
- * The buffer is borrowed until callback return; copy it to retain it. There
- * is no host-side averaging, decimation, left shifting, or floating-point
- * conversion. At 10 and 20 MSps the device's capture packer keeps one tap
- * sample in four before the samples reach the host.
+ * The buffer is borrowed until callback return; copy it to retain it. At the
+ * native rates there is no host-side averaging, decimation, left shifting, or
+ * floating-point conversion; the channel-filtered path with the 20 MHz filter
+ * only turns them by its offset (birriasdr_set_channel_filter). At 10 and 20 MSps
+ * the device's capture packer drops samples before they reach the host.
  * Run callbacks promptly: a stalled consumer can overrun the device's SRAM.
  * The center-frequency setter/getter, tuning-range getter, raw-gain mode/code
  * setters, gain-code getter and cancel_async may be called from the callback;
@@ -217,14 +232,78 @@ uint64_t birriasdr_get_center_freq(const birriasdr_dev_t *dev);
  * the filter fields it owns and the rate-dependent capture bits, but cannot
  * confirm that the 10, 20 and 80 MSps digital class latch took effect.
  * This is not a calibrated passband or an alias-rejection guarantee.
+ * 5000000, 2500000, 1250000 and 625000 run the hardware at 10 MSps and halve
+ * it on the host, one half-band filter per halving: passband the inner 80
+ * percent of the span, stopband 92.8 dB down, and two more bits of output.
+ * 20 and 40 MSps use the channel-filtered path by default; see
+ * birriasdr_set_channel_filter().
  */
 int birriasdr_set_sample_rate(birriasdr_dev_t *dev, uint32_t samples_per_second);
+
+/** With CAP_CHANNEL_FILTER, choose the receive path at 20 and 40 MSps for the
+ * next read: 1, the default, takes the samples after the chip's Wi-Fi channel
+ * filter; 0 the stock taps. Measured with a carrier swept past the span edge:
+ *
+ *   rate     path       -1 dB        -3 dB        folded in at the edge / 1.2x
+ *   20 MSps  stock      +-7.7 MHz    +-9.7 MHz    -4 dB / -9 dB
+ *   20 MSps  filtered   +-7.9 MHz    +-8.3 MHz    -80 dB, -29 dB at +10 MHz / below -70 dB
+ *   40 MSps  stock      +-15.6 MHz   +-19.2 MHz   -4 dB / -9 dB
+ *   40 MSps  filtered   +-13.4 MHz   +-13.7 MHz   -41 to -48 dB / below -54 dB
+ *
+ * The filtered path arrives as both chains at 40 MSps a chain, 320 MB/s, so it
+ * is used only when the host takes bursts of 3 or more from the data endpoint
+ * (tools/flipper-one/birria_burst); without them both rates use the stock path.
+ * At 20 MSps the chip's 20 MHz channel filter sits 1.25 MHz below its LO, so the
+ * library tunes 1.25 MHz high, turns the samples back and halves them with a
+ * 27-tap half-band stage: the passband is centered on the requested frequency, the
+ * output has two more bits (full scale 32768, birriasdr_get_full_scale) and the
+ * chip's DC notch and LO leakage sit at +1.25 MHz, a dip of about 5 dB at +1.1.
+ * 10 MSps and below and 80 MSps always use the stock path. Returns UNSUPPORTED
+ * for 1 on a backend without the capability, BUSY during a read.
+ */
+int birriasdr_set_channel_filter(birriasdr_dev_t *dev, int enabled);
+
+/** The channel-filter setting, 1 or 0. */
+int birriasdr_get_channel_filter(const birriasdr_dev_t *dev);
+
+/** 1 when the next read will use the channel-filtered path: the setting is on
+ * and either two chains are set, or the rate is 20 or 40 MSps and the host bursts.
+ */
+int birriasdr_get_channel_filter_active(const birriasdr_dev_t *dev);
 
 /** Return the nominal configured complex sample rate, or 0 for NULL. */
 uint32_t birriasdr_get_sample_rate(const birriasdr_dev_t *dev);
 
-/** Set gain mode: 1 forces the documented gain indices, 0 releases overrides.
- * Releasing overrides is not a claim of complete closed-loop AGC control.
+/** The sample value of full scale at the set rate: 8192 at the native rates,
+ * 32768 at the decimated ones, whose samples carry two more bits.
+ */
+uint32_t birriasdr_get_full_scale(const birriasdr_dev_t *dev);
+
+/** The USB endpoint burst the next read programs, 1 to 15, or 0 for the
+ * BIRRIA_BURST environment variable, else the ROM's setting. A burst above the
+ * ROM's takes effect only when the device's configuration descriptor advertises
+ * it, as mt7921-sdr-hold arranges on a Flipper One. Idle handles only.
+ */
+int birriasdr_set_usb_burst(birriasdr_dev_t *dev, unsigned burst);
+
+/** The burst the next read programs, from the setting or BIRRIA_BURST; 0 keeps the ROM's. */
+unsigned birriasdr_get_usb_burst(const birriasdr_dev_t *dev);
+
+/** The CPUs the library's threads run on, and a read's calling thread until the
+ * read returns, from the next read: a list such as "4-7" or "0,2", "" to leave
+ * them unpinned, or NULL for the BIRRIA_CPUS environment variable. Pinning
+ * applies on Linux only. Idle handles only.
+ */
+int birriasdr_set_cpus(birriasdr_dev_t *dev, const char *list);
+
+/** The CPU list in effect, from the setting or BIRRIA_CPUS; "" when unpinned. */
+const char *birriasdr_get_cpus(const birriasdr_dev_t *dev);
+
+/** Set gain mode: 1 forces the requested indices, 0 is automatic. With CAP_AGC
+ * automatic mode runs the library's AGC by default (see set_agc_mode), which
+ * keeps the indices forced and moves them; get_gain_codes reports its choice.
+ * Otherwise automatic mode releases the overrides to the chip, which is not a
+ * claim of complete closed-loop AGC control.
  * While idle, settings apply at the next read. With CAP_LIVE_GAIN, a running
  * capture changes registers synchronously without rebooting or stopping ICAP.
  * Calls serialize with startup/cleanup; BUSY means no live control window is
@@ -249,30 +328,98 @@ int birriasdr_set_gain_codes(birriasdr_dev_t *dev, const struct birriasdr_gain *
 int birriasdr_get_gain_codes(birriasdr_dev_t *dev, struct birriasdr_gain *gain,
                             int *manual);
 
-/** Reserved: calibrated tuner gain in tenths of a dB. UNSUPPORTED until the
- * measured stage-gain mapping is known; raw indices must not be labeled dB.
+/** Copy the measured stage table of the band holding the current center. With
+ * CAP_GAIN_DB; UNSUPPORTED for a band without measurements. Retuning to the
+ * other band changes the table but keeps the committed codes.
+ */
+int birriasdr_get_gain_table(const birriasdr_dev_t *dev, struct birriasdr_gain_table *table);
+
+/** Set the total gain in tenths of a dB above all-zero codes, for the current
+ * band. Requires manual mode, like set_gain_codes. The nearest reachable total
+ * is used, filling the LNA first, then the filter stage, then digital gain,
+ * since gain early in the chain gives the best sensitivity.
  */
 int birriasdr_set_tuner_gain(birriasdr_dev_t *dev, int tenths_db);
 
-/** Reserved: enumerate calibrated gains. UNSUPPORTED; does not fill gains. */
+/** The DC offset the current stream carries, in sample units (full scale 8192),
+ * estimated from the delivered samples. The chip notches DC in hardware; what is
+ * left is truncation in the digital gain stage, up to about -2 on I and Q at
+ * digital code 12 and none at 0 and 6. The estimate restarts when the digital
+ * code changes and settles to about 0.1 within 50 ms. Delivered samples are not
+ * changed; subtract it from them, as the Soapy module does for CF32.
+ */
+int birriasdr_get_dc_offset(const birriasdr_dev_t *dev, float *i, float *q);
+
+/** Report the codes set_tuner_gain would apply for this request in the current
+ * band, without applying them; for front ends that store codes while automatic.
+ */
+int birriasdr_tuner_gain_codes(const birriasdr_dev_t *dev, int tenths_db,
+                               struct birriasdr_gain *gain);
+
+/** List the reachable totals of set_tuner_gain for the current band, ascending,
+ * in tenths of a dB, about one dB apart. Fills at most capacity entries and
+ * returns how many there are; gains may be NULL to ask for the count.
+ */
 int birriasdr_get_tuner_gains(birriasdr_dev_t *dev, int *gains, size_t capacity);
 
-/** Reserved: global AGC enable/freeze. UNSUPPORTED because only individual
- * force fields are established; use tuner_gain_mode for those overrides.
+/** Choose what automatic gain mode does, with CAP_AGC. 1, the default, runs the
+ * library's AGC on the measured gain, LNA first, keeping the RMS level between
+ * about -30 and -12 dB of full scale: 6 dB down at once when the level is above
+ * that or a sample nears full scale, which also holds the gain there for
+ * 500 ms after the last such sample; below it, 1 dB up every 100 ms, and more
+ * than 12 dB below it 6 dB every 20 ms, except within 2 s of such a sample. 0 releases the overrides
+ * to the chip instead. Bands without a measured table leave the codes as they
+ * are under 1. Same idle/live rules as set_tuner_gain_mode.
  */
 int birriasdr_set_agc_mode(birriasdr_dev_t *dev, int enabled);
 
-/** Reserved: independently selectable RF filter bandwidth in Hz. The backend
- * applies the nominal profile that matches the sample rate. This setter remains
- * UNSUPPORTED until additional widths and their RF response are qualified.
+/** Choose the receive filter, with CAP_FILTER. Each sample rate has fixed filter
+ * widths to choose from (get_tuner_bandwidths): the smallest at least
+ * bandwidth_hz wide is used, and 0, the default, or a wider request gets the
+ * widest, which matches the span. Applies at the next read; BUSY during
+ * capture. They are nominal channel filters, not brick walls; see
+ * docs/mt7921.md for their measured shapes.
  */
 int birriasdr_set_tuner_bandwidth(birriasdr_dev_t *dev, uint32_t bandwidth_hz);
 
-/** Reserved: oscillator correction in ppm. UNSUPPORTED; no software DDC added. */
-int birriasdr_set_freq_correction(birriasdr_dev_t *dev, int ppm);
+/** The filter width in Hz the next or current read uses at the set sample rate. */
+uint32_t birriasdr_get_tuner_bandwidth(const birriasdr_dev_t *dev);
 
-/** Reserved: physical antenna routing. UNSUPPORTED; chain != antenna switch. */
+/** List the filter widths in Hz the set sample rate can use, ascending.
+ * Fills at most capacity entries and returns how many there are; widths may
+ * be NULL to ask for the count.
+ */
+int birriasdr_get_tuner_bandwidths(const birriasdr_dev_t *dev, uint32_t *widths, size_t capacity);
+
+/** Correct the tuning for a reference crystal that is ppm parts per million off,
+ * positive when it runs fast, as rtl-sdr does; -1000 to 1000. The synthesizer is
+ * programmed for center / (1 + ppm / 1e6) while get_center_freq keeps reporting
+ * the requested center. The sample clock shares the crystal and keeps its error.
+ * With CAP_FREQ_CORRECTION; while idle it applies at the next read, and during
+ * capture it retunes under the same rules as set_center_freq.
+ */
+int birriasdr_set_freq_correction(birriasdr_dev_t *dev, int ppm);
+int birriasdr_get_freq_correction(const birriasdr_dev_t *dev);
+
+#define BIRRIASDR_ANTENNA_AUTO 0xffu
+
+/** Choose the receive chain, with CAP_ANTENNA: 0, the default, or 1 below
+ * get_antenna_count. Each chain has its own antenna connector; which one is the
+ * board's to say. Applies at the next read; BUSY during capture. Gain codes
+ * apply to the chosen chain, and the gain table holds for both.
+ *
+ * BIRRIASDR_ANTENNA_AUTO keeps both chains receiving at the same gain codes and
+ * captures the one with more power: measured for about 15 ms each at the start
+ * of a read, before any sample is delivered, and again after each retune, when
+ * the samples of those 40 ms can come from either chain. read_sync skips the
+ * first comparison and captures the chain birriasdr_get_antenna reports.
+ */
 int birriasdr_set_antenna(birriasdr_dev_t *dev, unsigned antenna);
+/** The chain captured: the chosen one, or the automatic choice so far. */
+unsigned birriasdr_get_antenna(const birriasdr_dev_t *dev);
+/** 1 while the antenna is automatic. */
+int birriasdr_get_antenna_auto(const birriasdr_dev_t *dev);
+unsigned birriasdr_get_antenna_count(const birriasdr_dev_t *dev);
 
 /** Reserved: apply volatile calibration coefficients. UNSUPPORTED until their
  * format, routing and calibration procedure are decoded. Never programs eFuse.
@@ -320,7 +467,8 @@ int birriasdr_read_sync(birriasdr_dev_t *dev, int16_t *iq, uint32_t count,
 /** Stream until cancel_async, device loss, or an unrecovered hardware/protocol error.
  * Like librtlsdr, this blocks the calling thread while asynchronous USB reads
  * run. transfer_count=0 selects 64 queued transfers, or 256 on macOS.
- * Allowed values are 4..256.
+ * Allowed values are 4..256. On Linux a depth past what usbfs_memory_mb
+ * allows, about 119 at its default 16 MiB, is lowered to fit.
  * buffer_samples=0 selects 16384; otherwise use a multiple of 2048, <=262144.
  * A final callback may be shorter. Cancellation drains submitted device
  * packets before returning; callbacks can still arrive after cancellation.
@@ -336,6 +484,36 @@ int birriasdr_read_sync(birriasdr_dev_t *dev, int16_t *iq, uint32_t count,
 int birriasdr_read_async(birriasdr_dev_t *dev, birriasdr_read_async_cb_t callback,
                         void *context, uint32_t transfer_count,
                         uint32_t buffer_samples);
+
+/** Two-chain samples: iq[0] holds count samples of chain 0 and iq[1] of chain 1,
+ * taken at the same instants from one LO. Same rules as birriasdr_read_async_cb_t.
+ * The phase between the chains is steady within a read (measured 0.2 degrees
+ * standard deviation over 0.2 s) but differs from read to read, so direction
+ * finding needs a calibration in each read.
+ */
+typedef void (*birriasdr_read_multi_cb_t)(const int16_t *const *iq, unsigned channels,
+                                          uint32_t count, uint64_t first_sample, void *context);
+
+/** Choose the receive chains for the next read: 1 (chain 0) or 2 (chain 1) use
+ * the single-chain reads, like set_antenna; 3 captures both and needs
+ * birriasdr_read_async_multi(). UNSUPPORTED where the backend has one chain.
+ */
+int birriasdr_set_channels(birriasdr_dev_t *dev, unsigned mask);
+
+/** The chains the next read captures: 1, 2 or 3. */
+unsigned birriasdr_get_channels(const birriasdr_dev_t *dev);
+
+/** Stream both chains, set with birriasdr_set_channels(dev, 3), at 40 or 20 MSps
+ * a chain. Both use the two-chain format at 40 MSps a chain, 320 MB/s, so the
+ * host must take bursts of 3 or more (tools/flipper-one/birria_burst); 20 MSps
+ * keeps every other sample on the host, after the chip's 20 MHz channel filter
+ * (the channel-filter offset applies, as at single-chain 20 MSps). With the
+ * channel filter off the chains come from the stock taps, only filtered to the
+ * rate's profile. UNSUPPORTED for other rates or without the burst; otherwise
+ * the same contract as birriasdr_read_async().
+ */
+int birriasdr_read_async_multi(birriasdr_dev_t *dev, birriasdr_read_multi_cb_t callback,
+                               void *context, uint32_t depth, uint32_t buffer_samples);
 
 /** Request cancellation concurrently with read_async/read_sync or its callback.
  * Live gain/tuning operations are also allowed as documented above. Not async-signal-safe:
