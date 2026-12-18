@@ -34,6 +34,10 @@
 #ifndef WC_BLE_SEPARATE_TU
 #include "wc_ble_demod.c"
 #endif
+#include "wc_zigbee_demod.h"
+#ifndef WC_ZIGBEE_SEPARATE_TU
+#include "wc_zigbee_demod.c"
+#endif
 #include "wc_csi_extract.h"
 #ifndef WC_CSI_SEPARATE_TU
 #include "wc_csi_extract.c"
@@ -374,7 +378,9 @@ struct iq_pipe {
     int mux_v2;
     int iq_demod;
     int ble_demod;
+    int zigbee_demod;
     int csi_mode;
+    FILE *events_fp;
     int overlap_dc;
     int mimo;
     int xspec;
@@ -390,6 +396,7 @@ struct iq_pipe {
     uint64_t total_iq_samples;
     uint64_t frames_decoded;
     uint64_t ble_decoded;
+    uint64_t zigbee_decoded;
     uint64_t csi_packets;
     uint64_t csi_los;
     uint64_t csi_nlos;
@@ -622,6 +629,138 @@ struct ble_emit_ctx {
     struct iq_pipe *pipe;
 };
 
+static int json_escape_str(const char *src, char *dst, size_t cap) {
+    if (!src || !dst || cap < 3u) return -1;
+    size_t pos = 0u;
+    dst[pos++] = '"';
+    for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+        unsigned char c = *p;
+        const char *esc = NULL;
+        char ubuf[7];
+        size_t elen = 0u;
+        if (c == '"') { esc = "\\\""; elen = 2u; }
+        else if (c == '\\') { esc = "\\\\"; elen = 2u; }
+        else if (c == '\b') { esc = "\\b"; elen = 2u; }
+        else if (c == '\f') { esc = "\\f"; elen = 2u; }
+        else if (c == '\n') { esc = "\\n"; elen = 2u; }
+        else if (c == '\r') { esc = "\\r"; elen = 2u; }
+        else if (c == '\t') { esc = "\\t"; elen = 2u; }
+        else if (c < 0x20u || c == 0x7Fu) {
+            snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned)c);
+            esc = ubuf;
+            elen = 6u;
+        }
+        if (esc) {
+            if (pos + elen + 2u > cap) return -1;
+            memcpy(dst + pos, esc, elen);
+            pos += elen;
+        } else {
+            if (pos + 3u > cap) return -1;
+            dst[pos++] = (char)c;
+        }
+    }
+    dst[pos++] = '"';
+    dst[pos] = '\0';
+    return (int)pos;
+}
+
+static int format_ble_event_json(const wc_ble_pkt_t *pkt, char *buf, size_t cap) {
+    if (!pkt || !buf || cap == 0u) return -1;
+    const uint8_t zero_mac[6] = { 0 };
+    const uint8_t *a = pkt->has_adva ? pkt->adva : zero_mac;
+    char name_json[196];
+    if (pkt->has_name && pkt->name[0]) {
+        if (json_escape_str(pkt->name, name_json, sizeof(name_json)) < 0) return -1;
+    } else {
+        strcpy(name_json, "null");
+    }
+    char mfg_json[16];
+    if (pkt->has_company_id) {
+        snprintf(mfg_json, sizeof(mfg_json), "%u", (unsigned)pkt->company_id);
+    } else {
+        strcpy(mfg_json, "null");
+    }
+    int n = snprintf(buf, cap,
+                     "{\"kind\":\"ble\",\"ts_us\":%llu,\"ch\":%u,\"mhz\":%u,\"pdu\":%u,"
+                     "\"addr\":\"%02X:%02X:%02X:%02X:%02X:%02X\",\"random\":%s,"
+                     "\"rssi_dbm\":%d,\"name\":%s,\"mfg_id\":%s}",
+                     (unsigned long long)pkt->ts_us,
+                     (unsigned)pkt->channel,
+                     (unsigned)pkt->channel_mhz,
+                     (unsigned)pkt->pdu_type,
+                     a[0], a[1], a[2], a[3], a[4], a[5],
+                     pkt->tx_add ? "true" : "false",
+                     (int)pkt->rssi_dbm,
+                     name_json,
+                     mfg_json);
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+static void format_zigbee_addr_json(uint8_t mode, const uint8_t addr[8], char *out, size_t cap) {
+    if (mode == WC_ZIGBEE_ADDR_SHORT) {
+        snprintf(out, cap, "\"%02x%02x\"", addr[0], addr[1]);
+    } else if (mode == WC_ZIGBEE_ADDR_EXT) {
+        snprintf(out, cap, "\"%02x%02x%02x%02x%02x%02x%02x%02x\"",
+                 addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7]);
+    } else {
+        snprintf(out, cap, "null");
+    }
+}
+
+static int format_zigbee_event_json(const wc_zigbee_pkt_t *pkt, char *buf, size_t cap) {
+    if (!pkt || !buf || cap == 0u) return -1;
+    char pan_json[16];
+    if (pkt->has_dst_pan) {
+        snprintf(pan_json, sizeof(pan_json), "%u", (unsigned)pkt->dst_pan_id);
+    } else {
+        strcpy(pan_json, "null");
+    }
+    char src_json[24], dst_json[24];
+    format_zigbee_addr_json(pkt->src_addr_mode, pkt->src_addr, src_json, sizeof(src_json));
+    format_zigbee_addr_json(pkt->dst_addr_mode, pkt->dst_addr, dst_json, sizeof(dst_json));
+    int n = snprintf(buf, cap,
+                     "{\"kind\":\"zigbee\",\"ts_us\":%llu,\"ch\":%u,\"mhz\":%u,"
+                     "\"type\":%u,\"seq\":%u,\"dst_pan\":%s,"
+                     "\"src_addr\":%s,\"dst_addr\":%s,\"len\":%u,\"rssi_dbm\":%d}",
+                     (unsigned long long)pkt->ts_us,
+                     (unsigned)pkt->channel,
+                     (unsigned)pkt->channel_mhz,
+                     (unsigned)pkt->frame_type,
+                     (unsigned)pkt->seq_num,
+                     pan_json,
+                     src_json,
+                     dst_json,
+                     (unsigned)pkt->mpdu_len,
+                     (int)pkt->rssi_dbm);
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+static int format_csi_event_json(const wc_csi_report_t *rep, char *buf, size_t cap) {
+    if (!rep || !buf || cap == 0u) return -1;
+    double snr = isfinite(rep->snr_db) ? (double)rep->snr_db : 0.0;
+    double kdb = isfinite(rep->k_factor_db) ? (double)rep->k_factor_db : 0.0;
+    double rms = isfinite(rep->rms_delay_ns) ? (double)rep->rms_delay_ns : 0.0;
+    char aoa_json[24], conf_json[24];
+    if (rep->has_aoa && isfinite(rep->aoa_deg) && isfinite(rep->aoa_confidence)) {
+        snprintf(aoa_json, sizeof(aoa_json), "%.2f", (double)rep->aoa_deg);
+        snprintf(conf_json, sizeof(conf_json), "%.4f", (double)rep->aoa_confidence);
+    } else {
+        strcpy(aoa_json, "null");
+        strcpy(conf_json, "null");
+    }
+    int n = snprintf(buf, cap,
+                     "{\"kind\":\"csi\",\"ts_us\":%llu,\"mhz\":%u,\"chains\":%u,"
+                     "\"snr_db\":%.2f,\"k_db\":%.2f,\"rms_ns\":%.2f,"
+                     "\"los\":%s,\"aoa_deg\":%s,\"aoa_conf\":%s}",
+                     (unsigned long long)rep->ts_us,
+                     (unsigned)rep->channel_mhz,
+                     (unsigned)rep->num_chains,
+                     snr, kdb, rms,
+                     rep->is_los ? "true" : "false",
+                     aoa_json, conf_json);
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
 static void on_ble_pkt(const wc_ble_pkt_t *pkt, void *user) {
     struct ble_emit_ctx *bc = (struct ble_emit_ctx *)user;
     bc->pipe->ble_decoded++;
@@ -637,6 +776,43 @@ static void on_ble_pkt(const wc_ble_pkt_t *pkt, void *user) {
         fprintf(stderr, " mfg=0x%04x", (unsigned)pkt->company_id);
     }
     fputc('\n', stderr);
+    if (bc->pipe->events_fp) {
+        char line[512];
+        if (format_ble_event_json(pkt, line, sizeof(line)) > 0) {
+            fprintf(bc->pipe->events_fp, "%s\n", line);
+        }
+    }
+}
+
+struct zigbee_emit_ctx {
+    struct iq_pipe *pipe;
+};
+
+static void on_zigbee_pkt(const wc_zigbee_pkt_t *pkt, void *user) {
+    struct zigbee_emit_ctx *zc = (struct zigbee_emit_ctx *)user;
+    zc->pipe->zigbee_decoded++;
+    fprintf(stderr,
+            "ZIGBEE ch=%u (%u MHz) type=%u seq=%u len=%u rssi=%d dBm",
+            (unsigned)pkt->channel, (unsigned)pkt->channel_mhz,
+            (unsigned)pkt->frame_type, (unsigned)pkt->seq_num,
+            (unsigned)pkt->mpdu_len, (int)pkt->rssi_dbm);
+    if (pkt->has_dst_pan) {
+        fprintf(stderr, " pan=0x%04x", (unsigned)pkt->dst_pan_id);
+    }
+    if (pkt->src_addr_mode == WC_ZIGBEE_ADDR_SHORT) {
+        fprintf(stderr, " src=%02x%02x", pkt->src_addr[0], pkt->src_addr[1]);
+    } else if (pkt->src_addr_mode == WC_ZIGBEE_ADDR_EXT) {
+        fprintf(stderr, " src=%02x%02x%02x%02x%02x%02x%02x%02x",
+                pkt->src_addr[0], pkt->src_addr[1], pkt->src_addr[2], pkt->src_addr[3],
+                pkt->src_addr[4], pkt->src_addr[5], pkt->src_addr[6], pkt->src_addr[7]);
+    }
+    fputc('\n', stderr);
+    if (zc->pipe->events_fp) {
+        char line[384];
+        if (format_zigbee_event_json(pkt, line, sizeof(line)) > 0) {
+            fprintf(zc->pipe->events_fp, "%s\n", line);
+        }
+    }
 }
 
 #define MAX_CSI_DWELL_SAMPLES 512u
@@ -721,6 +897,12 @@ static void on_csi_report(const wc_csi_report_t *rep, void *user) {
                     rep->aoa_deg, rep->aoa_confidence, rep->inter_chain_phase_rad);
         }
         fputc('\n', stderr);
+    }
+    if (cc->pipe->events_fp) {
+        char line[384];
+        if (format_csi_event_json(rep, line, sizeof(line)) > 0) {
+            fprintf(cc->pipe->events_fp, "%s\n", line);
+        }
     }
 }
 
@@ -854,12 +1036,12 @@ static void *iq_scan_worker(void *arg) {
     float (*last_max_db)[NFFT_MAX] = (float (*)[NFFT_MAX])calloc(MAX_HOPS, sizeof(*last_max_db));
     int8_t *sc8_buf = (p->iq_fmt == WC_MUX_IQ_FMT_SC8)
         ? (int8_t *)malloc((size_t)MAX_IQ_CHUNK_SAMPLES * 2u) : NULL;
-    uint32_t *raw14_buf = ((p->iq_fmt == WC_MUX_IQ_FMT_DENSE_RAW14 || p->ble_demod) && p->mimo)
+    uint32_t *raw14_buf = ((p->iq_fmt == WC_MUX_IQ_FMT_DENSE_RAW14 || p->ble_demod || p->zigbee_demod) && p->mimo)
         ? (uint32_t *)malloc((size_t)MAX_IQ_CHUNK_SAMPLES * sizeof(uint32_t)) : NULL;
     int has_avg[MAX_HOPS] = {0};
     if (!blk_pwr || !avg_db || !last_max_db ||
         (p->iq_fmt == WC_MUX_IQ_FMT_SC8 && !sc8_buf) ||
-        ((p->iq_fmt == WC_MUX_IQ_FMT_DENSE_RAW14 || p->ble_demod) && p->mimo && !raw14_buf)) {
+        ((p->iq_fmt == WC_MUX_IQ_FMT_DENSE_RAW14 || p->ble_demod || p->zigbee_demod) && p->mimo && !raw14_buf)) {
         free(blk_pwr);
         free(avg_db);
         free(last_max_db);
@@ -879,6 +1061,7 @@ static void *iq_scan_worker(void *arg) {
     double last_stats = p->s0;
     wc_ofdm_ctx_t *demods[4] = { NULL, NULL, NULL, NULL };
     wc_ble_ctx_t *ble_demods[4] = { NULL, NULL, NULL, NULL };
+    wc_zigbee_ctx_t *zigbee_demods[4] = { NULL, NULL, NULL, NULL };
     wc_csi_ctx_t *csi_ctxs[4] = { NULL, NULL, NULL, NULL };
     struct csi_dwell_ctx *csi_dwell = p->csi_mode
         ? (struct csi_dwell_ctx *)malloc(sizeof(*csi_dwell)) : NULL;
@@ -981,6 +1164,7 @@ static void *iq_scan_worker(void *arg) {
                 g_stop = 1;
             }
         }
+
         if (p->mux && !write_err) {
             uint32_t plen = 14 + NFFT * 4;
             uint16_t rate_msps = slot_rate, nfft = NFFT;
@@ -1124,6 +1308,7 @@ static void *iq_scan_worker(void *arg) {
                             g_stop = 1;
                         }
                     }
+
                     if (p->mux && !write_err) {
                         uint64_t bts = cap_ts_us + (uint64_t)(burst_off / slot_rate);
                         uint16_t rate_msps = slot_rate;
@@ -1209,6 +1394,33 @@ static void *iq_scan_worker(void *arg) {
             }
         }
 
+        if (p->zigbee_demod && !write_err && cur_mhz >= 2400u && cur_mhz <= 2500u && slot_rate <= 160u) {
+            int ridx = rate_slot_idx(slot_rate);
+            if (!zigbee_demods[ridx]) zigbee_demods[ridx] = wc_zigbee_create(slot_rate);
+            wc_zigbee_ctx_t *zb = zigbee_demods[ridx];
+            if (zb) {
+                struct zigbee_emit_ctx zctx;
+                zctx.pipe = p;
+                if (!slot_mimo) {
+                    wc_zigbee_process_dense14(zb, burst, n_samp, mean_i0, mean_q0, 0,
+                                              cap_ts_us, cur_mhz, hop_cal, on_zigbee_pkt, &zctx);
+                } else if (raw14_buf) {
+                    size_t off = 0;
+                    while (off < n_samp) {
+                        size_t chunk = n_samp - off;
+                        if (chunk > MAX_IQ_CHUNK_SAMPLES) chunk = MAX_IQ_CHUNK_SAMPLES;
+                        for (size_t k = 0; k < chunk; k++) {
+                            raw14_buf[k] = burst[(off + k) * 2u];
+                        }
+                        uint64_t zts = cap_ts_us + (uint64_t)(off / slot_rate);
+                        wc_zigbee_process_dense14(zb, raw14_buf, chunk, mean_i0, mean_q0, 0,
+                                                  zts, cur_mhz, hop_cal, on_zigbee_pkt, &zctx);
+                        off += chunk;
+                    }
+                }
+            }
+        }
+
         if (p->mux && !write_err) {
             double nm = now_s();
             if (nm - last_stats >= 1.0) {
@@ -1239,6 +1451,7 @@ static void *iq_scan_worker(void *arg) {
     for (int i = 0; i < 4; i++) {
         if (demods[i]) wc_ofdm_destroy(demods[i]);
         if (ble_demods[i]) wc_ble_destroy(ble_demods[i]);
+        if (zigbee_demods[i]) wc_zigbee_destroy(zigbee_demods[i]);
         if (csi_ctxs[i]) wc_csi_destroy(csi_ctxs[i]);
     }
     free(csi_dwell);
@@ -1264,17 +1477,19 @@ struct hop_plan {
 };
 
 static void plan_one_hop(struct hop_plan *hp, uint16_t mhz, int is_mt7927,
-                         int want_mimo, int iq_demod, int ble_demod, int span_explicit, uint16_t req_rate,
+                         int want_mimo, int iq_demod, int ble_demod, int zigbee_demod,
+                         int span_explicit, uint16_t req_rate,
                          int dwell_ms, float squelch_db) {
     uint16_t rate;
     uint8_t hmimo = (uint8_t)(want_mimo ? 1 : 0);
 
     if (mhz < 2500u) {
         /* 2.4 GHz: 20 Msps matches Ch 1/6/11 channelization (3-5.6x recall vs 40/80 Msps);
-         * standalone --ble-demod uses 40 Msps across {2412, 2436, 2472} so ch 37/38/39 sit in +-10 MHz. */
+         * standalone --ble-demod uses 40 Msps across {2412, 2436, 2472};
+         * standalone --zigbee-demod uses 40 Msps across {2420, 2460}. */
         if (iq_demod) {
             rate = 20u;
-        } else if (ble_demod && !span_explicit) {
+        } else if ((ble_demod || zigbee_demod) && !span_explicit) {
             rate = 40u;
         } else if (!span_explicit) {
             rate = 20u;
@@ -1346,10 +1561,11 @@ static void plan_one_hop(struct hop_plan *hp, uint16_t mhz, int is_mt7927,
 }
 
 static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset, int iq_demod,
-                               int ble_demod, int is_mt7927, int want_mimo, int span_explicit,
-                               uint16_t req_rate, uint16_t *out_hops, int max_out) {
+                               int ble_demod, int zigbee_demod, int is_mt7927, int want_mimo,
+                               int span_explicit, uint16_t req_rate, uint16_t *out_hops, int max_out) {
     static const uint16_t k2g_20m[] = { 2412, 2437, 2462 };
     static const uint16_t k2g_ble[] = { 2412, 2436, 2472 };
+    static const uint16_t k2g_zigbee[] = { 2420, 2460 };
     static const uint16_t k5g_40m[] = { 5190, 5230, 5270, 5310, 5510, 5550, 5590, 5630, 5670, 5710, 5755, 5795, 5835 };
     static const uint16_t k5g_80m[] = { 5210, 5290, 5530, 5610, 5690, 5775 };
     static const uint16_t k6g_20m[] = {
@@ -1359,7 +1575,8 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
         5985, 6065, 6145, 6225, 6305, 6385, 6465, 6545, 6625, 6705, 6785, 6865, 6945, 7025, 7105
     };
     int ble_2g_plan = (is_preset && ble_demod && !iq_demod && !span_explicit);
-    if (!is_preset || (!iq_demod && !ble_2g_plan)) {
+    int zigbee_2g_plan = (is_preset && zigbee_demod && !ble_demod && !iq_demod && !span_explicit);
+    if (!is_preset || (!iq_demod && !ble_2g_plan && !zigbee_2g_plan)) {
         int n = (in_n > max_out) ? max_out : in_n;
         memcpy(out_hops, in_hops, (size_t)n * sizeof(uint16_t));
         return n;
@@ -1379,9 +1596,10 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
         uint16_t f = in_hops[i];
         if (f < 2500u) {
             if (!did_2g) {
-                const uint16_t *src = ble_2g_plan ? k2g_ble : k2g_20m;
+                const uint16_t *src = ble_2g_plan ? k2g_ble : (zigbee_2g_plan ? k2g_zigbee : k2g_20m);
                 size_t cnt = ble_2g_plan ? (sizeof(k2g_ble) / sizeof(k2g_ble[0]))
-                                         : (sizeof(k2g_20m) / sizeof(k2g_20m[0]));
+                                         : (zigbee_2g_plan ? (sizeof(k2g_zigbee) / sizeof(k2g_zigbee[0]))
+                                                           : (sizeof(k2g_20m) / sizeof(k2g_20m[0])));
                 for (size_t k = 0; k < cnt && out_n < max_out; k++)
                     out_hops[out_n++] = src[k];
                 did_2g = 1;
@@ -1415,9 +1633,9 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
 
 static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, int dwell_ms, double dur,
                        uint16_t iq_rate_msps, int span_explicit, int mux, int mux_v2, int iq_demod,
-                       int ble_demod, int csi_mode, int overlap_dc, int raw_db, int mimo, int xspec,
+                       int ble_demod, int zigbee_demod, int csi_mode, int overlap_dc, int raw_db, int mimo, int xspec,
                        uint8_t iq_fmt, enum win_kind wk, float cal_offset, float squelch_db,
-                       const char *iface, const char *session_token) {
+                       const char *iface, const char *session_token, FILE *events_fp) {
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq_burst", O_RDONLY);
     if (fd < 0) { perror("open /sys/kernel/debug/wc_mt7925_sdr/iq_burst"); return 1; }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -1442,14 +1660,15 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     }
 
     uint16_t hops[MAX_HOPS];
-    int n_hops = build_adaptive_hops(in_hops, in_n_hops, is_preset, iq_demod, ble_demod, is_mt7927,
-                                     want_mimo, span_explicit, iq_rate_msps, hops, MAX_HOPS);
+    int n_hops = build_adaptive_hops(in_hops, in_n_hops, is_preset, iq_demod, ble_demod, zigbee_demod,
+                                     is_mt7927, want_mimo, span_explicit, iq_rate_msps, hops, MAX_HOPS);
     struct hop_plan plans[MAX_HOPS];
     size_t max_alloc_bytes = 0;
     size_t max_blks_all = 0;
     uint16_t primary_rate = 0;
     for (int i = 0; i < n_hops; i++) {
-        plan_one_hop(&plans[i], hops[i], is_mt7927, want_mimo, iq_demod, ble_demod, span_explicit, iq_rate_msps, dwell_ms, squelch_db);
+        plan_one_hop(&plans[i], hops[i], is_mt7927, want_mimo, iq_demod, ble_demod, zigbee_demod,
+                     span_explicit, iq_rate_msps, dwell_ms, squelch_db);
         if (plans[i].max_bytes > max_alloc_bytes) max_alloc_bytes = plans[i].max_bytes;
         if (plans[i].max_blks > max_blks_all) max_blks_all = plans[i].max_blks;
         if (plans[i].rate_msps > primary_rate) primary_rate = plans[i].rate_msps;
@@ -1492,7 +1711,9 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     pipe.mux_v2 = mux_v2;
     pipe.iq_demod = iq_demod;
     pipe.ble_demod = ble_demod;
+    pipe.zigbee_demod = zigbee_demod;
     pipe.csi_mode = csi_mode;
+    pipe.events_fp = events_fp;
     pipe.overlap_dc = overlap_dc;
     pipe.mimo = want_mimo;
     pipe.xspec = xspec;
@@ -1575,7 +1796,7 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
             pthread_mutex_lock(&pipe.mu);
             /* In demod modes, avoid overlapping high-rate DMA with heavy DSP DRAM traffic. */
             while ((pipe.slots[pipe.prod_idx].ready ||
-                    ((iq_demod || ble_demod || csi_mode) && pipe.slots[pipe.prod_idx ^ 1].ready)) &&
+                    ((iq_demod || ble_demod || zigbee_demod || csi_mode) && pipe.slots[pipe.prod_idx ^ 1].ready)) &&
                    !pipe.write_err) {
                 pthread_cond_wait(&pipe.cv_free, &pipe.mu);
             }
@@ -1652,6 +1873,10 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     if (ble_demod) {
         fprintf(stderr, "%s ble-demod: %llu CRC-verified BLE advertising packets decoded\n",
                 chip_tag, (unsigned long long)pipe.ble_decoded);
+    }
+    if (zigbee_demod) {
+        fprintf(stderr, "%s zigbee-demod: %llu CRC-verified 802.15.4 packets decoded\n",
+                chip_tag, (unsigned long long)pipe.zigbee_decoded);
     }
     if (csi_mode) {
         double k_avg = pipe.csi_packets ? (pipe.csi_k_sum / (double)pipe.csi_packets) : 0.0;
@@ -1848,17 +2073,109 @@ static int selftest(void) {
         fft_init_win(WIN_HANN);
     }
 
-    /* Verify standalone --ble-demod --sweep 2g plan ({2412, 2436, 2472} at 40 Msps) */
+    /* Verify standalone --ble-demod, standalone --zigbee-demod, and combined 2G plans */
     {
-        uint16_t ble_in[1] = { 2442u };
-        uint16_t ble_out[MAX_HOPS] = {0};
-        int n_ble = build_adaptive_hops(ble_in, 1, 1, 0, 1, 1, 0, 0, 40u, ble_out, MAX_HOPS);
-        if (n_ble != 3 || ble_out[0] != 2412u || ble_out[1] != 2436u || ble_out[2] != 2472u) return 27;
+        uint16_t sweep_in[1] = { 2442u };
+        uint16_t plan_out[MAX_HOPS] = {0};
+        int n_ble = build_adaptive_hops(sweep_in, 1, 1, 0, 1, 0, 1, 0, 0, 40u, plan_out, MAX_HOPS);
+        if (n_ble != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 27;
         for (int i = 0; i < 3; i++) {
             struct hop_plan hp;
-            plan_one_hop(&hp, ble_out[i], 1, 0, 0, 1, 0, 40u, 110, 6.0f);
+            plan_one_hop(&hp, plan_out[i], 1, 0, 0, 1, 0, 0, 40u, 110, 6.0f);
             if (hp.rate_msps != 40u) return 28;
         }
+
+        int n_zb = build_adaptive_hops(sweep_in, 1, 1, 0, 0, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
+        if (n_zb != 2 || plan_out[0] != 2420u || plan_out[1] != 2460u) return 35;
+        for (int i = 0; i < 2; i++) {
+            struct hop_plan hp;
+            plan_one_hop(&hp, plan_out[i], 1, 0, 0, 0, 1, 0, 40u, 110, 6.0f);
+            if (hp.rate_msps != 40u) return 36;
+        }
+
+        int n_both = build_adaptive_hops(sweep_in, 1, 1, 0, 1, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
+        if (n_both != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 37;
+    }
+
+    /* Verify NDJSON event formatting helpers and JSON string escaping */
+    {
+        char jbuf[512];
+        wc_ble_pkt_t bpkt;
+        memset(&bpkt, 0, sizeof(bpkt));
+        bpkt.ts_us = 123456ULL;
+        bpkt.channel = 37u;
+        bpkt.channel_mhz = 2402u;
+        bpkt.pdu_type = 0u;
+        bpkt.tx_add = 1u;
+        bpkt.has_adva = 1u;
+        bpkt.adva[0] = 0x02u; bpkt.adva[1] = 0x11u; bpkt.adva[2] = 0x22u;
+        bpkt.adva[3] = 0x33u; bpkt.adva[4] = 0x44u; bpkt.adva[5] = 0x55u;
+        bpkt.rssi_dbm = -62;
+        bpkt.has_name = 1u;
+        strcpy(bpkt.name, "A\"B\\C\n\x01");
+        bpkt.has_company_id = 1u;
+        bpkt.company_id = 0x004Cu;
+        if (format_ble_event_json(&bpkt, jbuf, sizeof(jbuf)) <= 0) return 38;
+        if (strcmp(jbuf,
+                   "{\"kind\":\"ble\",\"ts_us\":123456,\"ch\":37,\"mhz\":2402,\"pdu\":0,"
+                   "\"addr\":\"02:11:22:33:44:55\",\"random\":true,\"rssi_dbm\":-62,"
+                   "\"name\":\"A\\\"B\\\\C\\n\\u0001\",\"mfg_id\":76}") != 0) return 39;
+
+        bpkt.has_name = 0u;
+        bpkt.has_company_id = 0u;
+        bpkt.tx_add = 0u;
+        if (format_ble_event_json(&bpkt, jbuf, sizeof(jbuf)) <= 0) return 40;
+        if (strstr(jbuf, "\"random\":false,\"rssi_dbm\":-62,\"name\":null,\"mfg_id\":null}") == NULL) return 41;
+
+        wc_zigbee_pkt_t zpkt;
+        memset(&zpkt, 0, sizeof(zpkt));
+        zpkt.ts_us = 987654ULL;
+        zpkt.channel = 15u;
+        zpkt.channel_mhz = 2425u;
+        zpkt.frame_type = WC_ZIGBEE_FTYPE_DATA;
+        zpkt.seq_num = 42u;
+        zpkt.has_dst_pan = 1u;
+        zpkt.dst_pan_id = 0x1234u;
+        zpkt.src_addr_mode = WC_ZIGBEE_ADDR_SHORT;
+        zpkt.src_addr[0] = 0xAAu; zpkt.src_addr[1] = 0xBBu;
+        zpkt.dst_addr_mode = WC_ZIGBEE_ADDR_EXT;
+        for (uint8_t i = 0; i < 8u; i++) zpkt.dst_addr[i] = i;
+        zpkt.mpdu_len = 25u;
+        zpkt.rssi_dbm = -71;
+        if (format_zigbee_event_json(&zpkt, jbuf, sizeof(jbuf)) <= 0) return 42;
+        if (strcmp(jbuf,
+                   "{\"kind\":\"zigbee\",\"ts_us\":987654,\"ch\":15,\"mhz\":2425,"
+                   "\"type\":1,\"seq\":42,\"dst_pan\":4660,"
+                   "\"src_addr\":\"aabb\",\"dst_addr\":\"0001020304050607\","
+                   "\"len\":25,\"rssi_dbm\":-71}") != 0) return 43;
+
+        zpkt.has_dst_pan = 0u;
+        zpkt.src_addr_mode = WC_ZIGBEE_ADDR_NONE;
+        zpkt.dst_addr_mode = WC_ZIGBEE_ADDR_NONE;
+        if (format_zigbee_event_json(&zpkt, jbuf, sizeof(jbuf)) <= 0) return 44;
+        if (strstr(jbuf, "\"dst_pan\":null,\"src_addr\":null,\"dst_addr\":null") == NULL) return 45;
+
+        wc_csi_report_t crep;
+        memset(&crep, 0, sizeof(crep));
+        crep.ts_us = 555000ULL;
+        crep.channel_mhz = 5250u;
+        crep.num_chains = 2u;
+        crep.snr_db = 24.5f;
+        crep.k_factor_db = 12.25f;
+        crep.rms_delay_ns = 35.5f;
+        crep.is_los = 1u;
+        crep.has_aoa = 1u;
+        crep.aoa_deg = -15.5f;
+        crep.aoa_confidence = 0.925f;
+        if (format_csi_event_json(&crep, jbuf, sizeof(jbuf)) <= 0) return 46;
+        if (strcmp(jbuf,
+                   "{\"kind\":\"csi\",\"ts_us\":555000,\"mhz\":5250,\"chains\":2,"
+                   "\"snr_db\":24.50,\"k_db\":12.25,\"rms_ns\":35.50,"
+                   "\"los\":true,\"aoa_deg\":-15.50,\"aoa_conf\":0.9250}") != 0) return 47;
+
+        crep.has_aoa = 0u;
+        if (format_csi_event_json(&crep, jbuf, sizeof(jbuf)) <= 0) return 48;
+        if (strstr(jbuf, "\"aoa_deg\":null,\"aoa_conf\":null}") == NULL) return 49;
     }
 
     /* Verify --overlap-dc stitching: fill 7-bin DC notch from overlapping hop within middle +-80% */
@@ -1911,7 +2228,7 @@ static int selftest(void) {
     if (!isfinite(default_cal_db(2442)) || !isfinite(default_cal_db(5250)) ||
         !isfinite(default_cal_db_rate(6425, 320))) return 34;
 
-    puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, windows hann/bh/flattop, invalid samples, DC notch, overlap-DC, BLE 2G plan, xspec, Sc8 BFP, squelch, sweeps)");
+    puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, windows hann/bh/flattop, invalid samples, DC notch, overlap-DC, BLE/Zigbee 2G plans, NDJSON events, xspec, Sc8 BFP, squelch, sweeps)");
     return 0;
 }
 
@@ -2145,6 +2462,7 @@ int main(int argc, char **argv) {
     int iq_scan = 0;
     int iq_demod = 0;
     int ble_demod = 0;
+    int zigbee_demod = 0;
     int csi_mode = 0;
     int overlap_dc = 0;
     int mimo = 0;
@@ -2162,6 +2480,7 @@ int main(int argc, char **argv) {
     float cal_offset = NAN;
     const char *iface = NULL;
     const char *session_token = NULL;
+    const char *events_json_path = NULL;
     uint16_t hops[MAX_HOPS];
     int n_hops = 0;
 
@@ -2171,7 +2490,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--iq-scan")) iq_scan = 1;
         else if (!strcmp(argv[i], "--iq-demod")) { iq_scan = 1; iq_demod = 1; }
         else if (!strcmp(argv[i], "--ble-demod")) { iq_scan = 1; ble_demod = 1; }
+        else if (!strcmp(argv[i], "--zigbee-demod")) { iq_scan = 1; zigbee_demod = 1; }
         else if (!strcmp(argv[i], "--csi")) { iq_scan = 1; csi_mode = 1; }
+        else if (!strcmp(argv[i], "--events-json")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--events-json requires a path\n");
+                return 2;
+            }
+            events_json_path = argv[++i];
+        }
         else if (!strcmp(argv[i], "--overlap-dc")) overlap_dc = 1;
         else if (!strcmp(argv[i], "--mimo")) { mimo = 1; iq_scan = 1; }
         else if (!strcmp(argv[i], "--xspec")) { xspec = 1; iq_scan = 1; }
@@ -2244,13 +2571,25 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, on_sig);
 
     if (iq_scan) {
+        FILE *events_fp = NULL;
+        if (events_json_path) {
+            events_fp = fopen(events_json_path, "w");
+            if (!events_fp) {
+                perror("open --events-json");
+                return 1;
+            }
+            setvbuf(events_fp, NULL, _IOLBF, 0);
+        }
         uint16_t iq_rate = (!span_explicit) ? 40u :
                            (span_mhz == 20) ? 20u :
                            (span_mhz == 80) ? 80u :
                            (span_mhz >= 160) ? 160u : 40u;
-        return run_iq_scan(hops, n_hops, is_preset_sweep, dwell_ms, dur, iq_rate, span_explicit,
-                           mux, mux_v2, iq_demod, ble_demod, csi_mode, overlap_dc, raw_db, mimo, xspec,
-                           iq_fmt, wk, cal_offset, squelch_db, iface, session_token);
+        int rc = run_iq_scan(hops, n_hops, is_preset_sweep, dwell_ms, dur, iq_rate, span_explicit,
+                             mux, mux_v2, iq_demod, ble_demod, zigbee_demod, csi_mode, overlap_dc,
+                             raw_db, mimo, xspec, iq_fmt, wk, cal_offset, squelch_db, iface,
+                             session_token, events_fp);
+        if (events_fp) fclose(events_fp);
+        return rc;
     }
 
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq", O_RDONLY);
