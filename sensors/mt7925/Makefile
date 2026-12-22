@@ -41,6 +41,10 @@ test: $(BUILD_DIR)/test_ofdm_demod $(BUILD_DIR)/test_ble_demod $(BUILD_DIR)/test
 	$(BUILD_DIR)/test_wc_mux_v2
 	$(BUILD_DIR)/test_cross_decoder
 	$(BUILD_DIR)/wc-mt7925-fft --selftest
+	@for bad in --no-such-option --center 5x; do \
+	  $(BUILD_DIR)/wc-mt7925-fft $$bad 2>/dev/null; \
+	  [ $$? -eq 2 ] || { echo "wc-mt7925-fft must refuse '$$bad' with status 2"; exit 1; }; \
+	done; echo "wc-mt7925-fft refuses unknown options and missing values"
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -2858,7 +2858,16 @@ int main(int argc, char **argv) {
             lpf_explicit = 1;
             i++;
         }
-        else if (argv[i][0] != 0x2d) dur = atof(argv[i]);
+        else {
+            /* A bare number is the duration. Anything else would be a request silently dropped. */
+            char *end = NULL;
+            double v = strtod(argv[i], &end);
+            if (argv[i][0] == '-' || end == argv[i] || *end != '\0') {
+                fprintf(stderr, "unknown option or missing value: %s\n", argv[i]);
+                return 2;
+            }
+            dur = v;
+        }
     }
 
     if (n_hops == 0) {
