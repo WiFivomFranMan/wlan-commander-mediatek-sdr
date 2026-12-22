@@ -1749,7 +1749,9 @@ static void plan_one_hop(struct hop_plan *hp, uint16_t mhz, int is_mt7927,
         } else if (!span_explicit) {
             rate = 20u;
         } else {
-            uint16_t max_2g = hmimo ? 40u : 80u;
+            /* At 80 Msps on Band 0 the MT7927 drops about one block in five, so no packet arrives whole. */
+            int whole_packets = is_mt7927 && (ble_demod || zigbee_demod);
+            uint16_t max_2g = (hmimo || whole_packets) ? 40u : 80u;
             rate = (req_rate > max_2g) ? max_2g : req_rate;
         }
         if (is_mt7927) hmimo = 0u; /* Band 0 2-chain tap only populates Path 0; avoid 2x zero padding */
@@ -2393,6 +2395,11 @@ static int selftest(void) {
                 if (window_reaches(plan_out[i], hp.rate_msps, 2405.0 + 5.0 * (ch - 11u), 1.5)) heard |= 1u << ch;
         }
         if (heard != 0x07FFF800u) return 54; /* every channel, 11..26 */
+        struct hop_plan wide;
+        plan_one_hop(&wide, 2437u, 1, 0, 0, 1, 0, 1, 80u, 110, 6.0f);
+        if (wide.rate_msps != 40u) return 61; /* 80 Msps drops blocks on Band 0 */
+        plan_one_hop(&wide, 2437u, 1, 0, 0, 0, 0, 1, 80u, 110, 6.0f);
+        if (wide.rate_msps != 80u) return 62;
 
         int n_both = build_adaptive_hops(sweep_in, 1, 1, 0, 1, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
         if (n_both != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 37;
