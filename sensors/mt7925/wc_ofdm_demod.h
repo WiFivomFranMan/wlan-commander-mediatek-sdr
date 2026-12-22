@@ -28,6 +28,8 @@ typedef struct {
     int8_t   rssi_dbm;       /* Estimated signal level (dBm) */
     uint16_t mpdu_len;       /* Length of decoded 802.11 MPDU including 4-byte FCS */
     const uint8_t *mpdu;     /* Pointer to verified 802.11 MPDU bytes */
+    uint8_t  header_only;    /* Beacons-only mode: the FCS failed but the 24-byte beacon header is
+                              * self-consistent; mpdu_len is 24 and nothing after it is valid */
 } wc_ofdm_frame_t;
 
 typedef void (*wc_ofdm_frame_cb)(const wc_ofdm_frame_t *frame, void *user);
@@ -40,7 +42,9 @@ wc_ofdm_ctx_t *wc_ofdm_create(uint32_t rate_msps);
 void wc_ofdm_destroy(wc_ofdm_ctx_t *ctx);
 
 /* With on != 0, decode only beacons and probe responses: the first bytes of each packet are decoded
- * on their own and any other packet is skipped. Much faster on a busy channel. */
+ * on their own and any other packet is skipped. Much faster on a busy channel.
+ * A beacon with a damaged body is still delivered, marked header_only, when its header proves itself
+ * (broadcast destination, source equal to BSSID): enough to know that the network is there. */
 void wc_ofdm_beacons_only(wc_ofdm_ctx_t *ctx, int on);
 
 /* Demodulate a wideband float I/Q buffer (length n_samp at ctx->rate_msps).

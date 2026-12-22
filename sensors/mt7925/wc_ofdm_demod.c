@@ -599,6 +599,14 @@ static void depunc_symbol_llrs(wc_ofdm_ctx_t *ctx, const float *deint_llr,
     *punc_phase = ph;
 }
 
+/* A beacon header proves itself without the FCS: FC and Duration are fixed, the destination is
+ * broadcast, and the address appears twice. That is over 100 known bits against the FCS's 32. */
+static int beacon_header_ok(const uint8_t *m) {
+    static const uint8_t head[10] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    static const uint8_t zero[6] = { 0 };
+    return !memcmp(m, head, sizeof(head)) && !memcmp(m + 10, m + 16, 6) && !(m[10] & 1u) && memcmp(m + 10, zero, 6);
+}
+
 static int decode_and_emit_mpdu(wc_ofdm_ctx_t *ctx, size_t dep_n,
                                 uint32_t total_data_bits, uint16_t psdu_len,
                                 const rate_info_t *ri,
@@ -645,7 +653,8 @@ static int decode_and_emit_mpdu(wc_ofdm_ctx_t *ctx, size_t dep_n,
                      | ((uint32_t)ctx->mpdu_buf[psdu_len - 3u] << 8)
                      | ((uint32_t)ctx->mpdu_buf[psdu_len - 2u] << 16)
                      | ((uint32_t)ctx->mpdu_buf[psdu_len - 1u] << 24);
-    if (calc_crc != pkt_crc) {
+    const int damaged = calc_crc != pkt_crc;
+    if (damaged && !(ctx->beacons_only && psdu_len >= 40u && beacon_header_ok(ctx->mpdu_buf))) {
         return 0;
     }
 
@@ -654,8 +663,9 @@ static int decode_and_emit_mpdu(wc_ofdm_ctx_t *ctx, size_t dep_n,
     frame.channel_mhz = ch_mhz;
     frame.rate_500kbps = ri->rate_500kbps;
     frame.rssi_dbm = (int8_t)lrintf(rssi_f);
-    frame.mpdu_len = psdu_len;
+    frame.mpdu_len = damaged ? 24u : psdu_len;
     frame.mpdu = ctx->mpdu_buf;
+    frame.header_only = (uint8_t)damaged;
     if (cb) cb(&frame, user);
     return 1;
 }
@@ -798,24 +808,38 @@ static int find_ltf(const float *sr, const float *si, float cfo, float *score_ou
 typedef struct {
     float inv_r[64], inv_i[64], w[48];
     float slope_r, slope_i;
+    float amp; /* signal level relative to the L-LTF */
 } eq_t;
+
+/* Distance from the nearest constellation level on one axis, for unit mean power. */
+static inline float axis_error(float x, int n_bpsc) {
+    const float unit = n_bpsc == 1 ? 1.0f : n_bpsc == 2 ? 0.70710678f : n_bpsc == 4 ? 0.31622777f : 0.15430335f;
+    const float top = n_bpsc <= 2 ? 1.0f : n_bpsc == 4 ? 3.0f : 7.0f;
+    float a = fabsf(x) / unit, l = 2.0f * floorf(0.5f * a) + 1.0f;
+    return (a - (l > top ? top : l)) * unit;
+}
 
 static void demod_symbol(const float *sr, const float *si, float phase, float cfo, eq_t *q, float pol,
                          int n_bpsc, const uint16_t *map, float *out) {
     float fr[64], fi[64], er[48], ei[48], raw[288];
     derotate64(sr, si, phase, cfo, fr, fi);
     fft64_fwd(fr, fi);
-    float nr = 0.0f, ni = 0.0f, pr = 0.0f, pi = 0.0f;
+    float nr = 0.0f, ni = 0.0f, pr = 0.0f, pi = 0.0f, h2sum = 1e-30f;
     for (int p = 0; p < 4; p++) {
         int bin = kPilotBins[p];
         /* Weighted by |H|^2 like the data: a faded pilot is mostly noise. */
         float h2 = 1.0f / (q->inv_r[bin] * q->inv_r[bin] + q->inv_i[bin] * q->inv_i[bin] + 1e-30f);
         float ref = kPilotBase[p] * pol * h2;
+        h2sum += h2;
         float a = (fr[bin] * q->inv_r[bin] - fi[bin] * q->inv_i[bin]) * ref;
         float b = (fr[bin] * q->inv_i[bin] + fi[bin] * q->inv_r[bin]) * ref;
         if (p < 2) { nr += a; ni += b; } else { pr += a; pi += b; }
     }
     float cpe = atan2f(ni + pi, nr + pr);
+    /* The chip's AGC may step its gain by 10 dB inside a packet. */
+    float amp = sqrtf((nr + pr) * (nr + pr) + (ni + pi) * (ni + pi)) / h2sum;
+    if (amp > 0.75f * q->amp && amp < 1.33f * q->amp) q->amp += 0.15f * (amp - q->amp);
+    else q->amp = amp > 1e-3f ? amp : 1e-3f;
     /* The slope across subcarriers drifts slowly (sample clock error), so it is averaged. */
     float cr = pr * nr + pi * ni, ci = pi * nr - pr * ni;
     float mag = sqrtf(cr * cr + ci * ci) + 1e-30f;
@@ -823,6 +847,9 @@ static void demod_symbol(const float *sr, const float *si, float phase, float cf
     q->slope_i += 0.15f * (ci / mag - q->slope_i);
     float slope = atan2f(q->slope_i, q->slope_r) / 28.0f;
     float c0 = cosf(cpe - 26.0f * slope), s0 = sinf(cpe - 26.0f * slope), dc = cosf(slope), ds = sinf(slope);
+    const float g = 1.0f / q->amp;
+    c0 *= g;
+    s0 *= g;
     float pc[53], ps[53];
     for (int k = 0; k < 53; k++) {
         pc[k] = c0; ps[k] = s0;
@@ -838,8 +865,17 @@ static void demod_symbol(const float *sr, const float *si, float phase, float cf
         ei[k] = b * pc[x] - a * ps[x];
     }
     demap_symbol(er, ei, n_bpsc, raw);
+    /* Trust each symbol by its own error: one symbol hit by a gain step or by a short burst of
+     * interference would otherwise outvote its neighbours. */
+    float ev = 0.0f, ws = 1e-30f;
+    for (int k = 0; k < 48; k++) {
+        float dx = axis_error(er[k], n_bpsc), dy = n_bpsc == 1 ? ei[k] : axis_error(ei[k], n_bpsc);
+        ev += q->w[k] * (dx * dx + dy * dy);
+        ws += q->w[k];
+    }
+    const float trust = 1.0f / (ev / ws + 0.03f);
     for (int k = 0, i = 0; k < 48; k++)
-        for (int b = 0; b < n_bpsc; b++, i++) raw[i] *= q->w[k];
+        for (int b = 0; b < n_bpsc; b++, i++) raw[i] *= q->w[k] * trust;
     for (int k = 0; k < 48 * n_bpsc; k++) out[k] = raw[map[k]];
 }
 
@@ -947,7 +983,7 @@ static size_t demod_channel_window(wc_ofdm_ctx_t *ctx, const float *sr, const fl
         derotate64(sr + ref + 64, si + ref + 64, 64.0f * cfo, cfo, br, bi);
         for (int k = 0; k < 64; k++) { ar[k] += br[k]; ai[k] += bi[k]; }
         fft64_fwd(ar, ai);
-        eq_t eq = { .slope_r = 1.0f };
+        eq_t eq = { .slope_r = 1.0f, .amp = 1.0f };
         float wsum = 0.0f;
         for (int k = -26; k <= 26; k++) {
             if (!k) continue;
@@ -2054,7 +2090,7 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                 if (rssi_f < -127.0f) rssi_f = -127.0f;
                 if (rssi_f > 0.0f) rssi_f = 0.0f;
 
-                wc_ofdm_frame_t frame;
+                wc_ofdm_frame_t frame = { 0 };
                 frame.ts_us = start_ts_us + (uint64_t)(sym0 / 20u);
                 frame.channel_mhz = ch_mhz;
                 frame.rate_500kbps = rate_500k;

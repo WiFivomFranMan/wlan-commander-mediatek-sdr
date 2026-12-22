@@ -1,17 +1,20 @@
 /* SPDX-License-Identifier: MIT
  *
- * Fast 5/6 GHz BSSID scan from raw IQ (MT7927, 160 Msps).
+ * Fast 5/6 GHz BSSID scan from raw IQ (MT7927 at 160 Msps, MT7925 at 80 Msps).
  *
- * A normal scan listens to one 20 MHz channel at a time for a whole beacon interval. Here one
+ * A normal scan listens to one 20 MHz channel at a time for a whole beacon interval. Here a whole
  * 160 MHz block is captured for one beacon interval and all eight of its 20 MHz channels are
- * decoded from the same samples, so 12 blocks cover the 84 channels of both bands.
+ * decoded from the same samples, so 12 blocks cover the 87 channels of both bands. The MT7925 can
+ * only stream 80 MHz without gaps; it needs 22 blocks.
  *
- * The radio is never idle: blocks are captured back to back to RAM on one core while the other
- * cores decode the blocks already there.
+ * The radio is hardly ever idle: one core captures block after block, taking turns between file
+ * handles whose buffers the driver keeps apart, while the other cores decode the finished blocks in
+ * place. The samples are never copied: a copy beside a running capture costs that capture samples.
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <math.h>
 #include <pthread.h>
 #include <sched.h>
@@ -29,44 +32,56 @@
 
 #define SDR_DIR "/sys/kernel/debug/wc_mt7925_sdr/"
 #define PARAM_DIR "/sys/module/mt7925e/parameters/"
-#define RATE_MSPS 160u
-#define RING_CHUNKS 2046u          /* longest burst of a driver without long bursts, 26 ms */
 #define CHUNK_BYTES 8192u
-#define MAX_BLOCKS 16
-#define MAX_BURSTS 192
-#define MAX_JOBS (MAX_BURSTS + 16)
-#define OVERLAP (RATE_MSPS * 3000u)  /* parts of a burst share 3 ms: longer than any beacon */
+#define MAX_BLOCKS 48
+#define MAX_JOBS (2 * MAX_BLOCKS + 16)
+#define OVERLAP (rate_msps * 3000u)  /* parts of a burst share 3 ms: longer than any beacon */
 #define MAX_BSS 1024
+#define MAX_HANDLES 4              /* the driver keeps up to four bursts, 72 MB each */
 
-/* Every 20 MHz channel of 5 GHz (5180-5885) and 6 GHz (5955-7115), eight per block. */
-static const uint16_t kBlocks[] = { 5250, 5570, 5690, 5815,
-                                    6025, 6185, 6345, 6505, 6665, 6825, 6985, 7045 };
+/* Every 20 MHz channel of 5 GHz (5180-5320, 5500-5720, 5745-5885) and 6 GHz (5955-7115). */
+static const uint16_t kBlocks160[] = { 5250, 5570, 5690, 5815,
+                                       6025, 6185, 6345, 6505, 6665, 6825, 6985, 7045 };
+static const uint16_t kBlocks80[] = { 5210, 5290, 5530, 5610, 5690, 5775, 5855,
+                                      5985, 6065, 6145, 6225, 6305, 6385, 6465, 6545, 6625, 6705, 6785, 6865, 6945, 7025, 7085 };
+static uint32_t rate_msps = 160;
+static const uint16_t *blocks = kBlocks160;
+static int n_centers = sizeof(kBlocks160) / sizeof(kBlocks160[0]);
+
+static void use_80_msps(void) {
+    rate_msps = 80;
+    blocks = kBlocks80;
+    n_centers = sizeof(kBlocks80) / sizeof(kBlocks80[0]);
+}
 
 struct burst {
-    const uint32_t *words;
+    const uint32_t *words;  /* NULL until a decoder has mapped it */
     size_t n_samp;
     uint64_t ts_us;
     uint16_t center;
-    uint8_t block;
+    uint8_t block, parts;
 };
 
 struct bss {
     uint8_t mac[6];
     uint16_t mhz;
     int8_t rssi;
-    uint16_t frames;
+    uint16_t frames, damaged;   /* damaged: identified by the beacon header alone */
 };
 
-static struct burst bursts[MAX_BURSTS];
+static struct burst bursts[MAX_BLOCKS];
 static int n_bursts;
-static struct burst jobs[MAX_JOBS];   /* what the decoders work on: a burst or a part of one */
+static struct burst jobs[MAX_JOBS];   /* what the decoders work on: a burst to map, or a part of one */
 static int n_jobs, next_job, jobs_closed;
-static pthread_cond_t more_jobs = PTHREAD_COND_INITIALIZER;
+static int parts_left[MAX_BLOCKS];    /* of each burst */
+static int n_unfinished;              /* bursts handed over and not completely decoded */
+static struct { int fd, busy; } handles[MAX_HANDLES]; /* burst k belongs to handle k % n_handles */
+static int n_handles, replaying, failed;
+static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static struct bss table[MAX_BSS];
 static int n_bss;
 static uint64_t n_frames;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-static unsigned max_chunks = RING_CHUNKS;
 static double busy_s[MAX_BLOCKS];
 
 static double now_s(void) {
@@ -85,7 +100,7 @@ static int put(const char *path, unsigned v) {
 static void on_frame(const wc_ofdm_frame_t *f, void *user) {
     (void)user;
     const uint8_t *m = f->mpdu;
-    if (f->mpdu_len < 28u || (m[0] != 0x80 && m[0] != 0x50)) return; /* beacon, probe response */
+    if (f->mpdu_len < 24u || (m[0] != 0x80 && m[0] != 0x50)) return; /* beacon, probe response */
     pthread_mutex_lock(&mu);
     n_frames++;
     int i = 0;
@@ -97,6 +112,7 @@ static void on_frame(const wc_ofdm_frame_t *f, void *user) {
     }
     if (i < n_bss) {
         table[i].frames++;
+        table[i].damaged += f->header_only;
         if (f->rssi_dbm > table[i].rssi) { table[i].rssi = f->rssi_dbm; table[i].mhz = f->channel_mhz; }
     }
     pthread_mutex_unlock(&mu);
@@ -115,26 +131,48 @@ static void dc_mean(const uint32_t *w, size_t n, float *mi, float *mq) {
     *mq = c ? (float)sq / (float)c : 0.0f;
 }
 
-/* Hand a burst to the decoders, in several overlapping parts when they would otherwise be idle. */
-static void add_jobs(const struct burst *b, int parts) {
+/* Queue a burst in several overlapping parts, for when the decoders would otherwise be idle. */
+static void add_parts(const struct burst *b) {
+    int parts = b->parts;
     size_t len = b->n_samp / (size_t)parts & ~(size_t)255u;
     if (parts > 1 && len < 2u * OVERLAP) { parts = 1; len = b->n_samp; }
     pthread_mutex_lock(&mu);
+    parts_left[b->block] = parts;
     for (int i = 0; i < parts && n_jobs < MAX_JOBS; i++) {
         size_t at = (size_t)i * len, n = i == parts - 1 ? b->n_samp - at : len + OVERLAP;
         jobs[n_jobs] = *b;
         jobs[n_jobs].words += at;
         jobs[n_jobs].n_samp = n;
-        jobs[n_jobs++].ts_us += at / RATE_MSPS;
+        jobs[n_jobs++].ts_us += at / rate_msps;
     }
-    pthread_cond_broadcast(&more_jobs);
+    pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&mu);
+}
+
+/* All of the burst is decoded (or could not be mapped): its buffers may be captured into again. */
+static void finish(struct burst *b) {
+    if (!replaying && b->words) munmap((void *)(uintptr_t)b->words, b->n_samp * 4u);
+    pthread_mutex_lock(&mu);
+    b->words = replaying ? b->words : NULL;
+    handles[b->block % n_handles].busy = 0;
+    n_unfinished--;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&mu);
+}
+
+static void submit(struct burst *b) {
+    pthread_mutex_lock(&mu);
+    n_unfinished++;
+    if (!b->words) jobs[n_jobs++] = *b;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&mu);
+    if (b->words) add_parts(b);
 }
 
 static void close_jobs(void) {
     pthread_mutex_lock(&mu);
     jobs_closed = 1;
-    pthread_cond_broadcast(&more_jobs);
+    pthread_cond_broadcast(&changed);
     pthread_mutex_unlock(&mu);
 }
 
@@ -142,53 +180,67 @@ static void *decode_worker(void *arg) {
     wc_ofdm_ctx_t *ctx = arg;
     for (;;) {
         pthread_mutex_lock(&mu);
-        while (next_job == n_jobs && !jobs_closed) pthread_cond_wait(&more_jobs, &mu);
+        while (next_job == n_jobs && !(jobs_closed && !n_unfinished)) pthread_cond_wait(&changed, &mu);
         const struct burst *b = next_job < n_jobs ? &jobs[next_job++] : NULL;
         pthread_mutex_unlock(&mu);
-        if (!b) break;
+        if (!b) return NULL;
+        struct burst *whole = &bursts[b->block];
+        if (!b->words) {
+            void *p = mmap(NULL, b->n_samp * 4u, PROT_READ, MAP_SHARED, handles[b->block % n_handles].fd, 0);
+            if (p == MAP_FAILED) { perror("iq_burst: map"); failed = 1; finish(whole); continue; }
+            whole->words = p;
+            add_parts(whole);
+            continue;
+        }
         float mi, mq;
         double t = now_s();
         dc_mean(b->words, b->n_samp, &mi, &mq);
         wc_ofdm_process_dense14(ctx, b->words, b->n_samp, mi, mq, 0, b->ts_us, b->center,
-                                b->center < 5925u ? -95.0f : -97.0f, on_frame, NULL);
+                                b->center < 5925u ? -116.3f : -115.3f /* spec/calibration.json */, on_frame, NULL);
         t = now_s() - t;
         pthread_mutex_lock(&mu);
         busy_s[b->block] += t;
+        int last = --parts_left[b->block] == 0;
         pthread_mutex_unlock(&mu);
+        if (last) finish(whole);
     }
-    return NULL;
 }
 
-/* One block: bursts back to back until `listen_s` of air has been covered since the first sample. */
-static int capture_block(int fd, int freq_fd, int block, int parts, double listen_s, uint8_t *pool, size_t pool_bytes,
-                         size_t *used, double *tune_s, double *air_s) {
+/* Tune, then record one block through the handle whose turn it is. */
+static int capture_block(int freq_fd, int block, int parts, unsigned chunks, double *tune_s) {
+    static uint32_t first[CHUNK_BYTES / 4u];
     char num[16];
     double t = now_s();
-    int len = snprintf(num, sizeof(num), "%u\n", kBlocks[block]);
-    int tries = 0;
+    int len = snprintf(num, sizeof(num), "%u\n", blocks[block % n_centers]), tries = 0, h = block % n_handles;
     while (pwrite(freq_fd, num, (size_t)len, 0) != len)
         if (errno != EAGAIN || ++tries > 3) { perror("tune"); return -1; }
     *tune_s = now_s() - t;
-    *air_s = 0.0;
-    double end = now_s() + listen_s;
-    while (now_s() < end) {
-        if (n_bursts == MAX_BURSTS || *used + (size_t)max_chunks * CHUNK_BYTES > pool_bytes) { fprintf(stderr, "IQ buffer is full\n"); return -1; }
-        double left = end - now_s();
-        unsigned chunks = (unsigned)ceil(left * RATE_MSPS * 1e6 / 2048.0);
-        chunks = chunks > max_chunks ? max_chunks : chunks < 128u ? 128u : (chunks + 1u) & ~1u;
-        static unsigned last;
-        if (chunks != last && put(PARAM_DIR "wc_burst_chunks", chunks)) return -1;
-        last = chunks;
-        double t0 = now_s();
-        ssize_t got = pread(fd, pool + *used, (size_t)chunks * CHUNK_BYTES, 0);
-        if (got < 4096) { perror("iq_burst"); return -1; }
-        struct burst *b = &bursts[n_bursts++];
-        *b = (struct burst){ (const uint32_t *)(pool + *used), (size_t)got / 4u, (uint64_t)(t0 * 1e6), kBlocks[block], (uint8_t)block };
-        *used += (size_t)got;
-        add_jobs(b, parts);
-        *air_s += (double)b->n_samp / (RATE_MSPS * 1e6);
-    }
+
+    pthread_mutex_lock(&mu);
+    while (handles[h].busy) pthread_cond_wait(&changed, &mu);
+    handles[h].busy = 1;
+    pthread_mutex_unlock(&mu);
+
+    double t0 = now_s();
+    if (pread(handles[h].fd, first, CHUNK_BYTES, 0) != (ssize_t)CHUNK_BYTES) { perror("iq_burst"); return -1; }
+    bursts[block] = (struct burst){ NULL, (size_t)chunks * CHUNK_BYTES / 4u, (uint64_t)(t0 * 1e6), blocks[block % n_centers], (uint8_t)block, (uint8_t)parts };
+    n_bursts++;
     return 0;
+}
+
+/* MT7925 streams 160 Msps for well under a millisecond only; 80 Msps has no gaps. */
+static int chip_is_mt7925(void) {
+    glob_t g = { 0 };
+    int yes = 0;
+    if (!glob("/sys/bus/pci/drivers/mt7925e/*/device", 0, NULL, &g))
+        for (size_t i = 0; i < g.gl_pathc; i++) {
+            unsigned id = 0;
+            FILE *f = fopen(g.gl_pathv[i], "r");
+            if (f && fscanf(f, "%x", &id) == 1 && id == 0x7925) yes = 1;
+            if (f) fclose(f);
+        }
+    globfree(&g);
+    return yes;
 }
 
 static int n_cpus(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
@@ -208,79 +260,90 @@ static void capture_priority(int on) {
 }
 
 /* Recording: for each burst a 24-byte header {n_samp u64, ts_us u64, center u32, block u32}, then its words. */
-static int save_raw(const char *path) {
-    FILE *f = fopen(path, "wb");
-    if (!f) { perror(path); return -1; }
-    int bad = 0;
-    for (int i = 0; i < n_bursts && !bad; i++) {
-        uint64_t h[2] = { bursts[i].n_samp, bursts[i].ts_us };
-        uint32_t c[2] = { bursts[i].center, bursts[i].block };
-        bad = fwrite(h, 16, 1, f) != 1 || fwrite(c, 8, 1, f) != 1 || fwrite(bursts[i].words, 4, bursts[i].n_samp, f) != bursts[i].n_samp;
-    }
-    return (fclose(f) || bad) ? -1 : 0;
+static int save_burst(FILE *f, const struct burst *b, int fd) {
+    uint64_t h[2] = { b->n_samp, b->ts_us };
+    uint32_t c[2] = { b->center, b->block };
+    void *p = mmap(NULL, b->n_samp * 4u, PROT_READ, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { perror("iq_burst: map"); return -1; }
+    int bad = fwrite(h, 16, 1, f) != 1 || fwrite(c, 8, 1, f) != 1 || fwrite(p, 4, b->n_samp, f) != b->n_samp;
+    munmap(p, b->n_samp * 4u);
+    return bad ? -1 : 0;
 }
 
-static int load_raw(const char *path, uint8_t *pool, size_t pool_bytes) {
+static int load_bursts(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) { perror(path); return -1; }
-    size_t used = 0;
     uint64_t h[2];
-    uint32_t c[2];
-    while (n_bursts < MAX_BURSTS && fread(h, 16, 1, f) == 1 && fread(c, 8, 1, f) == 1) {
-        if (h[0] > (pool_bytes - used) / 4u || c[1] >= MAX_BLOCKS || fread(pool + used, 4, h[0], f) != h[0]) { fclose(f); return -1; }
-        bursts[n_bursts++] = (struct burst){ (const uint32_t *)(pool + used), h[0], h[1], (uint16_t)c[0], (uint8_t)c[1] };
-        used += h[0] * 4u;
+    uint32_t c[2], *w;
+    int bad = 0;
+    while (!bad && n_bursts < MAX_BLOCKS && fread(h, 16, 1, f) == 1 && fread(c, 8, 1, f) == 1) {
+        bad = h[0] < 4096u || h[0] > 1u << 28 || c[1] != (uint32_t)n_bursts || !(w = malloc(h[0] * 4u)) || fread(w, 4, h[0], f) != h[0];
+        if (!bad) { bursts[n_bursts] = (struct burst){ w, h[0], h[1], (uint16_t)c[0], (uint8_t)n_bursts, 1 }; n_bursts++; }
     }
     fclose(f);
-    return 0;
+    return bad || !n_bursts ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
     const char *save = NULL, *replay = NULL;
     double listen_ms = 108.0;
-    int threads = n_cpus(), n_blocks = (int)(sizeof(kBlocks) / sizeof(kBlocks[0]));
+    int threads = n_cpus(), passes = 1, msps = 0, n_blocks;
+    n_handles = 3;
     for (int i = 1; i < argc; i++) {
         int more = i + 1 < argc;
         if (!strcmp(argv[i], "--listen-ms") && more) listen_ms = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--passes") && more) passes = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--threads") && more) threads = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--msps") && more) msps = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--buffers") && more) n_handles = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--save") && more) save = argv[++i];
         else if (!strcmp(argv[i], "--replay") && more) replay = argv[++i];
         else {
-            fprintf(stderr, "usage: %s [--listen-ms MS] [--threads N] [--save FILE | --replay FILE]\n"
+            fprintf(stderr, "usage: %s [--listen-ms MS] [--passes N] [--msps 160|80] [--threads N] [--buffers N] [--save FILE | --replay FILE]\n"
                             "Prints one JSON object. It contains BSSIDs: keep it private.\n", argv[0]);
             return 2;
         }
     }
-    if (threads < 1 || threads > 16 || listen_ms < 5.0 || listen_ms > 500.0) { fprintf(stderr, "value out of range\n"); return 2; }
+    if (!msps) msps = !replay && chip_is_mt7925() ? 80 : 160;
+    if (msps == 80) use_80_msps();
+    if ((msps != 80 && msps != 160) || threads < 1 || threads > 16 || listen_ms < 27.0 || listen_ms > 111.0 || n_handles < 1 || n_handles > MAX_HANDLES || passes < 1 || passes * n_centers > MAX_BLOCKS) {
+        fprintf(stderr, "value out of range\n");
+        return 2;
+    }
 
-    size_t pool_bytes = (size_t)(n_blocks * (listen_ms / 1000.0 + 0.03) * RATE_MSPS * 4e6) + 2u * 8704u * CHUNK_BYTES;
+    n_blocks = passes * n_centers;
+    const unsigned chunks = ((unsigned)ceil(listen_ms * rate_msps * 1000.0 / 2048.0) + 1u) & ~1u; /* 8 KiB each */
+    const unsigned per_chunk = rate_msps == 80 ? 2 : 1; /* the MT7925 driver counts 4 KiB frames */
     double t0 = now_s();
-    uint8_t *pool = mmap(NULL, pool_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (pool == MAP_FAILED) { perror("IQ buffer"); return 1; }
-    madvise(pool, pool_bytes, MADV_HUGEPAGE);
-    for (size_t k = 0; k < pool_bytes; k += 4096) pool[k] = 1; /* no page faults during capture */
     wc_ofdm_ctx_t *ctx[16]; /* one per thread, made here because the first one also builds shared tables */
     for (int i = 0; i < threads; i++) {
-        if (!(ctx[i] = wc_ofdm_create(RATE_MSPS))) { fprintf(stderr, "out of memory\n"); return 1; }
+        if (!(ctx[i] = wc_ofdm_create(rate_msps))) { fprintf(stderr, "out of memory\n"); return 1; }
         wc_ofdm_beacons_only(ctx[i], 1);
     }
-    double alloc_s = now_s() - t0;
 
-    double tune[MAX_BLOCKS] = { 0 }, air[MAX_BLOCKS] = { 0 }, span[MAX_BLOCKS] = { 0 };
-    size_t used = 0;
-    int fd = -1, freq_fd = -1;
+    double tune[MAX_BLOCKS] = { 0 }, span[MAX_BLOCKS] = { 0 };
+    int freq_fd = -1;
+    FILE *rec = NULL;
     if (replay) {
-        if (load_raw(replay, pool, pool_bytes)) { fprintf(stderr, "cannot replay %s\n", replay); return 1; }
+        replaying = 1;
+        if (load_bursts(replay)) { fprintf(stderr, "cannot replay %s\n", replay); return 1; }
+        n_blocks = n_bursts;
     } else {
-        fd = open(SDR_DIR "iq_burst", O_RDONLY);
-        freq_fd = open(SDR_DIR "freq", O_WRONLY);
-        if (fd < 0 || freq_fd < 0) { fprintf(stderr, "the radio is not in SDR mode (wc-mt7925-mode sdr)\n"); return 1; }
-        if (flock(fd, LOCK_EX | LOCK_NB)) { fprintf(stderr, "another reader owns the radio\n"); return 1; }
+        for (int i = 0; i < n_handles; i++)
+            if ((handles[i].fd = open(SDR_DIR "iq_burst", O_RDONLY)) < 0) { fprintf(stderr, "the radio is not in SDR mode (wc-mt7925-mode sdr)\n"); return 1; }
+        if ((freq_fd = open(SDR_DIR "freq", O_WRONLY)) < 0) { perror("freq"); return 1; }
+        if (flock(handles[0].fd, LOCK_EX | LOCK_NB)) { fprintf(stderr, "another reader owns the radio\n"); return 1; }
         struct stat st;
-        if (!fstat(fd, &st) && st.st_size > 0) max_chunks = (unsigned)(st.st_size / CHUNK_BYTES) & ~1u;
-        if (max_chunks <= 4096u) max_chunks = RING_CHUNKS;
-        if (put(PARAM_DIR "wc_burst_mimo", 0) || put(PARAM_DIR "wc_burst_bw", 3)) return 1;
+        if (fstat(handles[0].fd, &st) || st.st_size < (off_t)chunks * (off_t)CHUNK_BYTES) { fprintf(stderr, "this driver cannot record a whole beacon interval; update it\n"); return 1; }
+        if (put(PARAM_DIR "wc_burst_mimo", 0) || put(PARAM_DIR "wc_burst_bw", rate_msps == 80 ? 2 : 3) || put(PARAM_DIR "wc_burst_chunks", rate_msps == 80 ? 4098 : 2048)) return 1;
+        /* The driver allocates a handle's buffers on its first long burst; get that out of the way. */
+        char first[CHUNK_BYTES];
+        for (int i = 0; i < n_handles; i++)
+            if (pread(handles[i].fd, first, CHUNK_BYTES, 0) != (ssize_t)CHUNK_BYTES) { perror("iq_burst"); return 1; }
+        if (put(PARAM_DIR "wc_burst_chunks", chunks * per_chunk)) return 1;
+        if (save && !(rec = fopen(save, "wb"))) { perror(save); return 1; }
     }
+    double alloc_s = now_s() - t0;
 
     pthread_t th[16];
     const int early = replay || threads < n_cpus() || n_cpus() < 2 ? threads : n_cpus() - 1; /* decoders during the capture */
@@ -290,19 +353,17 @@ int main(int argc, char **argv) {
         if (pthread_create(&th[started], NULL, decode_worker, ctx[started])) { fprintf(stderr, "decoder could not start\n"); return 1; }
         if (!replay && n_cpus() > 1) set_cpus(th[started], 0, n_cpus() - 2);
     }
-    if (replay) {
-        for (int i = 0; i < n_bursts; i++) add_jobs(&bursts[i], i == n_bursts - 1 ? threads : 1);
-    } else {
-        capture_priority(1);
-        for (int k = 0; k < n_blocks; k++) {
-            double t = now_s();
-            if (capture_block(fd, freq_fd, k, k == n_blocks - 1 ? threads : 1, listen_ms / 1000.0, pool, pool_bytes, &used, &tune[k], &air[k])) return 1;
-            span[k] = now_s() - t;
-        }
-        capture_priority(0);
-        close(freq_fd);
-        close(fd);
+    if (!replay) capture_priority(1);
+    for (int k = 0; k < n_blocks; k++) {
+        double t = now_s();
+        int parts = k == n_blocks - 1 ? threads : 1;
+        if (replay) bursts[k].parts = (uint8_t)parts;
+        else if (capture_block(freq_fd, k, parts, chunks, &tune[k])) return 1;
+        if (rec && save_burst(rec, &bursts[k], handles[k % n_handles].fd)) { fprintf(stderr, "could not save %s\n", save); return 1; }
+        submit(&bursts[k]);
+        span[k] = now_s() - t;
     }
+    if (!replay) capture_priority(0);
     double capture_s = now_s() - t_scan0;
     close_jobs();
     for (int i = 0; i < early; i++) set_cpus(th[i], 0, n_cpus() - 1);
@@ -310,19 +371,20 @@ int main(int argc, char **argv) {
         if (pthread_create(&th[started], NULL, decode_worker, ctx[started])) break;
     for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
     double wall_s = now_s() - t_scan0;
+    if (rec && fclose(rec)) { perror(save); return 1; }
+    if (failed) return 1;
 
-    printf("{\"mode\":\"%s\",\"wall_s\":%.3f,\"capture_s\":%.3f,\"decode_s\":%.3f,\"alloc_s\":%.3f,\"channels\":84,\"bursts\":%d,\"frames\":%llu,\"blocks\":[",
+    printf("{\"mode\":\"%s\",\"wall_s\":%.3f,\"capture_s\":%.3f,\"decode_s\":%.3f,\"alloc_s\":%.3f,\"channels\":87,\"bursts\":%d,\"frames\":%llu,\"blocks\":[",
            replay ? "replay" : "sdr", wall_s, capture_s, wall_s - capture_s, alloc_s, n_bursts, (unsigned long long)n_frames);
     for (int k = 0; k < n_blocks; k++)
         printf("%s{\"center\":%u,\"tune_s\":%.4f,\"span_s\":%.4f,\"air_s\":%.4f,\"decode_cpu_s\":%.3f}", k ? "," : "",
-               kBlocks[k], tune[k], span[k], air[k], busy_s[k]);
+               bursts[k].center, tune[k], span[k], (double)bursts[k].n_samp / (rate_msps * 1e6), busy_s[k]);
     printf("],\"bssids\":{");
     for (int i = 0; i < n_bss; i++) {
         const uint8_t *m = table[i].mac;
-        printf("%s\"%02x:%02x:%02x:%02x:%02x:%02x\":{\"freqs\":[%u],\"n\":%u,\"sig\":%d}", i ? "," : "",
-               m[0], m[1], m[2], m[3], m[4], m[5], table[i].mhz, table[i].frames, table[i].rssi);
+        printf("%s\"%02x:%02x:%02x:%02x:%02x:%02x\":{\"freqs\":[%u],\"n\":%u,\"n_header_only\":%u,\"sig\":%d}", i ? "," : "",
+               m[0], m[1], m[2], m[3], m[4], m[5], table[i].mhz, table[i].frames, table[i].damaged, table[i].rssi);
     }
     printf("}}\n");
-    if (save && save_raw(save)) { fprintf(stderr, "could not save %s\n", save); return 1; }
     return 0;
 }

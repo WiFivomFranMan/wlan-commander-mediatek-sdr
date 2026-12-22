@@ -10,7 +10,41 @@ Linux sensor-side helpers for PCIe MediaTek MT7925 (`14c3:7925`, `160 MHz`) and 
   - Supports fast multi-hop 2.4 / 5 / 6 GHz wideband sweeping (`--sweep 2g | 5g | 6g | 5g6g | tri` or `--hops f1,f2,...`) via direct in-kernel RF SPI (`/sys/kernel/debug/wc_mt7925_sdr/freq` with VCO PLL lock verification on `0xca4`; fallback to `--iface` / `iw` when `freq` is absent).
   - Removes per-frame IQ DC mean before FFT and linearly interpolates the 7-bin center DC/LO skirt (`509..515`) anchored on the medians of `505..508` and `516..519`.
   - Applies band-appropriate dBm estimated calibration offsets (`-88.3 dB` for 2.4 GHz, `-94.5..-97.8 dB` across 5/6 GHz; override with `--cal-db` or `--raw-db`).
+- `wc_mt7925_scan.c` — Fast BSSID scan of every 5 and 6 GHz channel from raw IQ. See "Fast BSSID scan" below.
 - `wc-mt7925-mode` — Zero-reboot mode switcher (`status | sdr | wifi7`) supporting MT7925 (`20|40|80|160 MHz`) and MT7927 (`20|40|80|160|320 MHz`), reporting JSON capability status (`wideband_160mhz_sdr`, `wideband_320mhz_sdr`, `chip`, `mode`, `phy`), and on the MT7927 the `signals` block of `spec/wc-mux.md` section 4. Reports `wideband_320mhz_sdr: true` on MT7927 (hardware-proven 320 Msps 6 GHz complex 14-bit IQ via `UNI_CMD 0x30` `bw=4`, `NFFT=2048` at 156.25 kHz RBW) and `false` on MT7925.
+
+## Fast BSSID scan
+
+```bash
+sudo wc-mt7925-mode sdr
+sudo wc-mt7925-scan              # one JSON object: timing, then each BSSID with its channel and level
+sudo wc-mt7925-scan --passes 2   # twice the time, finds more of the weak networks
+```
+
+The output contains BSSIDs: keep it private.
+
+| | MT7927 | MT7925 |
+|---|---|---|
+| Block | 160 MHz at 160 Msps | 80 MHz at 80 Msps |
+| Blocks for all 87 channels | 12 | 22 |
+| Time | 1.57 s measured | about 2.7 s calculated, **not tested on hardware** |
+
+A normal passive scan of 84 of these channels took 25.5 s on the same MT7927. At -85 dBm or stronger
+it found 98.6% of the networks and the fast scan 97.6%; below that the passive scan is much better
+([measurement](../../evidence/mt7927-fast-bssid-scan-2026-12-22.md)). 2.4 GHz is not covered.
+
+What it needs and what it does to the host:
+
+- MT7927 needs a PCIe Gen3 slot. Some boards start the slot at Gen2; that is too slow.
+- Three recordings of 71 MB are held in memory while it runs (`--buffers`), and freed when it exits.
+- The driver records with interrupts and preemption off on one core, for 108 ms at a time. The tool
+  uses the last core for that. A single-core host stalls for the length of each recording.
+- Beacons whose checksum fails are still reported when the header is intact; `n_header_only` counts them.
+
+Read `iq_burst` at offset 0 to record. A recording longer than the driver's ring (MT7927: 2,048 chunks
+or more at `wc_burst_bw=3`; MT7925: more than 4,096 frames at `wc_burst_bw=1` or `2`) stays in buffers
+of that file handle and can be mapped (`PROT_READ`, `MAP_SHARED`, offset 0) instead of read. A handle
+cannot record again until its mapping is gone. Up to four handles have buffers of their own.
 
 ## Qualification and driver provenance
 

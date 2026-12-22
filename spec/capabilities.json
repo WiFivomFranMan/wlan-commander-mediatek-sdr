@@ -204,7 +204,7 @@
         { "sample_rate_msps": 40, "usable_span_mhz": 40, "bytes_per_sample": 16, "chains": 2, "mode": "debugfs_dma_burst_mimo", "iq_format": "DenseRaw14", "notes": "Gapless 2-chain MRC (640 MB/s raw over UMAC, 200/200 zero-overrun standalone bursts); UMAC 0x05 packs Path0+Path1 into 16 B/sample." },
         { "sample_rate_msps": 80, "usable_span_mhz": 80, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14", "notes": "200/200 zero-overrun standalone bursts (640 MB/s)." },
         { "sample_rate_msps": 80, "usable_span_mhz": 80, "bytes_per_sample": 16, "chains": 2, "mode": "debugfs_dma_burst_mimo", "iq_format": "DenseRaw14", "notes": "Hardware 80 Msps 2-chain 0x05 verified (d448=0x00210014), but 16 B/sample UMAC format demands 1,280 MB/s vs ~833 MB/s PCIe Gen3 x1 host ceiling (~51.5 Msps effective, chunk skips)." },
-        { "sample_rate_msps": 160, "usable_span_mhz": 160, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14", "notes": "Band 1 (5/6 GHz); Band 0 (2.4 GHz) hardware caps at 80 Msps." },
+        { "sample_rate_msps": 160, "usable_span_mhz": 160, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_dma_burst", "iq_format": "DenseRaw14", "notes": "Band 1 (5/6 GHz); Band 0 (2.4 GHz) hardware caps at 80 Msps. Bursts of up to 111 ms, one beacon interval, can be memory-mapped (evidence/mt7927-fast-bssid-scan-2026-12-22.md)." },
         { "sample_rate_msps": 320, "usable_span_mhz": 320, "bytes_per_sample": 4, "chains": 1, "mode": "debugfs_snapshot", "iq_format": "DenseRaw14" }
       ],
       "host_constraints": [

@@ -926,7 +926,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,2266 @@
+@@ -24,6 +31,2473 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -1172,7 +1172,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +#define WC27_BURST_MAX_CHUNKS 4096U /* max 4096 x 4 KiB Path0 = 16 MiB = 209.72 ms @ 20 Msps */
 +#define WC27_BURST_MAX_BYTES (WC27_BURST_MAX_CHUNKS * 8192U)
-+#define WC27_LONG_MAX_CHUNKS 8704U /* 160 Msps only: 71 MB = 111 ms, one beacon interval and a long beacon */
++#define WC27_LONG_MAX_CHUNKS 8704U /* 111 ms: one beacon interval and a long beacon. 71 MB at 160 Msps */
 +#define MT7925_WC_SPECTRUM_CMD (__MCU_CMD_FIELD_UNI | __MCU_CMD_FIELD_WM | 0x30)
 +static DEFINE_MUTEX(wc27_burst_lock);
 +static u32 *wc27_burst_buf;
@@ -1230,15 +1230,28 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	dma_free_pages(d, size, virt_to_page(buf), dma, DMA_FROM_DEVICE);
 +}
 +
-+/* Long 160 Msps bursts: every buffer the card has filled is swapped for a fresh one from this pool,
-+ * so the burst can outlast the ring without copying a sample while it runs. Afterwards entry n is
-+ * chunk n of the burst.
++/* Long bursts. On MT7927 (160 Msps) every buffer the card has filled is swapped for a fresh one from
++ * this pool, so the burst can outlast the ring without copying a sample while it runs. On MT7925
++ * (80 Msps, 4 KiB frames that each start with a header word) the frames are unpacked into the pool.
++ * Afterwards entry n is the n-th 8 KiB of the burst.
 + */
-+static u32 **wc27_long_slot;
-+static dma_addr_t *wc27_long_dma;
-+static u32 wc27_long_cnt;
-+static u32 wc27_long_filled;	/* chunks of the last burst that belong to the CPU */
-+static u32 wc27_long_returned;	/* of those, already given back to the device */
++struct wc27_pool {
++	struct mutex lock;	/* taken inside wc27_burst_lock */
++	struct file *owner;
++	u32 **slot;
++	dma_addr_t *dma;
++	u32 cnt;
++	u32 filled;	/* chunks of the last burst that belong to the CPU */
++	u32 returned;	/* of those, already given back to the device */
++	atomic_t mapped;	/* user mappings of them: no new burst until all are gone */
++};
++
++static struct wc27_pool wc27_pools[] = {
++	{ .lock = __MUTEX_INITIALIZER(wc27_pools[0].lock) },
++	{ .lock = __MUTEX_INITIALIZER(wc27_pools[1].lock) },
++	{ .lock = __MUTEX_INITIALIZER(wc27_pools[2].lock) },
++	{ .lock = __MUTEX_INITIALIZER(wc27_pools[3].lock) },
++};
 +
 +static int wc27_send_spectrum(struct mt792x_dev *dev, bool enable, u32 ring,
 +			      u32 length_samples, u32 bw, u32 phy_idx)
@@ -1398,59 +1411,89 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	return bad;
 +}
 +
-+static void wc27_long_free(struct mt792x_dev *dev)
++/* MT7927 swaps pool buffers into its DMA ring. MT7925 fills them with the CPU, so there the device
++ * never owns them, and an invalidate would throw samples away.
++ */
++static void wc27_pool_sync(struct mt792x_dev *dev, struct wc27_pool *pool, u32 n, bool for_cpu)
++{
++	if (!is_mt7927(&dev->mt76))
++		return;
++	if (for_cpu)
++		dma_sync_single_for_cpu(dev->mt76.dev, pool->dma[n], 8192U, DMA_FROM_DEVICE);
++	else
++		dma_sync_single_for_device(dev->mt76.dev, pool->dma[n], 8192U, DMA_FROM_DEVICE);
++}
++
++static void wc27_long_free(struct mt792x_dev *dev, struct wc27_pool *pool)
 +{
 +	u32 i;
 +
-+	for (i = 0; i < wc27_long_cnt; i++)
-+		wc_iq_buf_free(dev->mt76.dev, wc27_long_slot[i], wc27_long_dma[i], 8192U);
-+	kvfree(wc27_long_slot);
-+	kvfree(wc27_long_dma);
-+	wc27_long_slot = NULL;
-+	wc27_long_dma = NULL;
-+	wc27_long_cnt = 0;
-+	wc27_long_filled = 0;
-+	wc27_long_returned = 0;
++	for (i = 0; i < pool->cnt; i++)
++		wc_iq_buf_free(dev->mt76.dev, pool->slot[i], pool->dma[i], 8192U);
++	kvfree(pool->slot);
++	kvfree(pool->dma);
++	pool->slot = NULL;
++	pool->dma = NULL;
++	pool->cnt = 0;
++	pool->filled = 0;
++	pool->returned = 0;
 +}
 +
-+static int wc27_long_alloc(struct mt792x_dev *dev)
++static int wc27_long_alloc(struct mt792x_dev *dev, struct wc27_pool *pool)
 +{
 +	struct device *d = dev->mt76.dev;
++	/* the same air time takes half the bytes at the 80 Msps of MT7925 */
++	u32 cnt = is_mt7927(&dev->mt76) ? WC27_LONG_MAX_CHUNKS : WC27_LONG_MAX_CHUNKS / 2U;
 +
-+	if (wc27_long_cnt == WC27_LONG_MAX_CHUNKS)
++	if (pool->cnt == cnt)
 +		return 0;
-+	wc27_long_slot = kvcalloc(WC27_LONG_MAX_CHUNKS, sizeof(*wc27_long_slot), GFP_KERNEL);
-+	wc27_long_dma = kvcalloc(WC27_LONG_MAX_CHUNKS, sizeof(*wc27_long_dma), GFP_KERNEL);
-+	if (!wc27_long_slot || !wc27_long_dma)
++	pool->slot = kvcalloc(cnt, sizeof(*pool->slot), GFP_KERNEL);
++	pool->dma = kvcalloc(cnt, sizeof(*pool->dma), GFP_KERNEL);
++	if (!pool->slot || !pool->dma)
 +		goto err;
-+	for (; wc27_long_cnt < WC27_LONG_MAX_CHUNKS; wc27_long_cnt++) {
-+		wc27_long_slot[wc27_long_cnt] = wc_iq_buf_alloc(d, &wc27_long_dma[wc27_long_cnt], 8192U);
-+		if (!wc27_long_slot[wc27_long_cnt])
++	for (; pool->cnt < cnt; pool->cnt++) {
++		pool->slot[pool->cnt] = wc_iq_buf_alloc(d, &pool->dma[pool->cnt], 8192U);
++		if (!pool->slot[pool->cnt])
 +			goto err;
 +	}
 +	return 0;
 +err:
-+	wc27_long_free(dev);
++	wc27_long_free(dev, pool);
 +	return -ENOMEM;
 +}
 +
-+/* Give the buffers of the last long burst back to the device, whether or not they were read. */
-+static void wc27_long_return(struct mt792x_dev *dev)
++/* The pool of an open iq_burst file. Claiming one needs wc27_burst_lock. */
++static struct wc27_pool *wc27_pool_of(struct file *file, bool claim)
 +{
-+	for (; wc27_long_returned < wc27_long_filled; wc27_long_returned++)
-+		dma_sync_single_for_device(dev->mt76.dev, wc27_long_dma[wc27_long_returned],
-+					   8192U, DMA_FROM_DEVICE);
-+	wc27_long_filled = 0;
-+	wc27_long_returned = 0;
++	u32 i;
++
++	for (i = 0; i < ARRAY_SIZE(wc27_pools); i++)
++		if (READ_ONCE(wc27_pools[i].owner) == file)
++			return &wc27_pools[i];
++	for (i = 0; claim && i < ARRAY_SIZE(wc27_pools); i++)
++		if (!wc27_pools[i].owner) {
++			WRITE_ONCE(wc27_pools[i].owner, file);
++			return &wc27_pools[i];
++		}
++	return NULL;
++}
++
++/* Give the buffers of the last long burst back to the device, whether or not they were read. */
++static void wc27_long_return(struct mt792x_dev *dev, struct wc27_pool *pool)
++{
++	for (; pool->returned < pool->filled; pool->returned++)
++		wc27_pool_sync(dev, pool, pool->returned, false);
++	pool->filled = 0;
++	pool->returned = 0;
 +}
 +
 +/* Swap the finished buffer at the ring tail for fresh pool entry `n`. */
-+static void wc27_long_swap(u32 n)
++static void wc27_long_swap(struct wc27_pool *pool, u32 n)
 +{
 +	u32 t = wc27_rx_tail;
 +
-+	swap(wc27_rx_slot[t], wc27_long_slot[n]);
-+	swap(wc27_rx_slot_dma[t], wc27_long_dma[n]);
++	swap(wc27_rx_slot[t], pool->slot[n]);
++	swap(wc27_rx_slot_dma[t], pool->dma[n]);
 +	wc27_rx_desc[t].buf0 = cpu_to_le32(lower_32_bits(wc27_rx_slot_dma[t]));
 +	wc27_rx_desc[t].buf1 = cpu_to_le32(upper_32_bits(wc27_rx_slot_dma[t]) & 0xfU);
 +	wc27_rx_desc[t].info = 0;
@@ -1460,7 +1503,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	wc27_rx_tail = (t + 1U) & (WC27_DMA_RING_CNT - 1U);
 +}
 +
-+static int wc27_capture_burst(struct mt792x_dev *dev)
++/* `pool` receives a long burst; its lock is held. */
++static int wc27_capture_burst(struct mt792x_dev *dev, struct wc27_pool *pool)
 +{
 +	struct mt76_dev *mdev = &dev->mt76;
 +	const struct mt76_bus_ops *ops = dev->bus_ops;
@@ -1533,9 +1577,14 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		wc27_direct_ring = false;
 +	}
 +	longb = (linear_4b && dma_chunks >= ring_cnt);
-+	wc27_long_return(dev);
++	if (pool && atomic_read(&pool->mapped))
++		return -EBUSY;
++	if (pool)
++		wc27_long_return(dev, pool);
 +	if (longb) {
-+		ret = wc27_long_alloc(dev);
++		if (!pool)
++			return -EBUSY;
++		ret = wc27_long_alloc(dev, pool);
 +		if (ret)
 +			return ret;
 +	}
@@ -1681,7 +1730,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +				while (budget-- && reaped < chunk &&
 +				       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
-+					wc27_long_swap(reaped++);
++					wc27_long_swap(pool, reaped++);
 +					rx_pending_kick++;
 +				}
 +				if (rx_pending_kick >= 8U) {
@@ -1738,7 +1787,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			for (tries = 0; tries < 200 && reaped < dma_chunks; tries++) {
 +				while (reaped < dma_chunks &&
 +				       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
-+					wc27_long_swap(reaped++);
++					wc27_long_swap(pool, reaped++);
 +					rx_pending_kick++;
 +				}
 +				if (reaped < dma_chunks)
@@ -1749,7 +1798,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +				ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
 +				rx_pending_kick = 0;
 +			}
-+			wc27_long_filled = reaped;
++			pool->filled = reaped;
 +		} else if (direct_zero_copy) {
 +			/* Wait for all HRX0 descriptors to complete; wc27_iq_burst_read()
 +			 * copies directly from wc27_rx_slot[] to userspace with zero memcpy! */
@@ -1878,7 +1927,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	return 0x80000000U | (bw << 24);
 +}
 +
-+static int wc25_capture_burst(struct mt792x_dev *dev)
++/* `pool` receives a burst of more than WC27_BURST_MAX_CHUNKS frames; its lock is held. */
++static int wc25_capture_burst(struct mt792x_dev *dev, struct wc27_pool *pool)
 +{
 +	/* MT7925 ICAP0 via 480 MHz RV32I PSE-DMA pump:
 +	 *   mimo=0:
@@ -1906,6 +1956,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	u32 i, reaped = 0, bad = 0, enq_cnt = 0, seq, out_samps = 0;
 +	u32 c0, lpf_bw, eff_bw, d448, d440_cur, cr9_idle, cr9_arm, cr9_trig;
 +	u64 t0_ns = 0, t1_ns = 0, deadline_ns;
++	const u32 *first;
++	bool longb = (linear_4b && !oneshot && !bench && req_chunks > WC27_BURST_MAX_CHUNKS);
 +	int tries;
 +
 +	if (mimo && !bench && bw > 1U)
@@ -1913,12 +1965,23 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +	if (oneshot)
 +		n_frames = clamp_t(u32, req_chunks, 1U, 60U);
++	else if (longb)
++		n_frames = min_t(u32, req_chunks, WC27_LONG_MAX_CHUNKS) & ~1U;
 +	else if (linear_4b)
 +		n_frames = n_chunks;
 +	else
 +		n_frames = n_chunks * 2U;
 +
-+	if (!wc27_burst_buf) {
++	if (pool && atomic_read(&pool->mapped))
++		return -EBUSY;
++	if (pool)
++		wc27_long_return(dev, pool);
++	if (longb) {
++		int ret = pool ? wc27_long_alloc(dev, pool) : -EBUSY;
++
++		if (ret)
++			return ret;
++	} else if (!wc27_burst_buf) {
 +		wc27_burst_buf = vmalloc(WC27_BURST_MAX_BYTES);
 +		if (!wc27_burst_buf)
 +			return -ENOMEM;
@@ -2090,7 +2153,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
 +				dma_addr_t p = wc25_rx_slot_dma[wc27_rx_tail];
 +				const u32 *src_w = wc25_rx_slot[wc27_rx_tail];
-+				u32 *dst_w = wc27_burst_buf + out_samps;
++				u32 *dst_w = longb ? pool->slot[out_samps >> 11] + (out_samps & 2047U) :
++						     wc27_burst_buf + out_samps;
 +				u32 k;
 +
 +				dma_sync_single_for_cpu(mdev->dev, p, 4096U, DMA_FROM_DEVICE);
@@ -2150,7 +2214,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		wc_sdr_mmio_wr(dev, 0x830ad468U, wc25_orig_d468);
 +		wc_sdr_mmio_wr(dev, 0x830ad464U, wc25_orig_d464);
 +	}
-+	if (linear_4b || mimo) {
++	if ((linear_4b || mimo) && !longb) {
 +		const u64 *buf64 = (const u64 *)wc27_burst_buf;
 +		u32 n64 = out_samps >> 1;
 +		for (i = 0; i < n64; i++) {
@@ -2158,14 +2222,17 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +				bad++;
 +		}
 +	}
-+	wc27_burst_bytes = out_samps * 4U;
++	wc27_burst_bytes = longb ? 0 : out_samps * 4U;
++	if (longb)
++		pool->filled = out_samps >> 11;
++	first = longb ? pool->slot[0] : wc27_burst_buf;
 +
 +	dev_info(mdev->dev,
 +		 "WC MT7925 PSE-DMA: bw=%u lin4b=%u mimo=%u oneshot=%u reaped=%u/%u enq=%u samps=%u bad=%u dur_us=%llu w0..3=%08x/%08x/%08x/%08x\n",
 +		 raw_bw, linear_4b ? 1U : 0U, mimo ? 1U : 0U, oneshot ? 1U : 0U,
 +		 reaped, n_frames, enq_cnt, out_samps, bad,
 +		 (unsigned long long)div_u64(t1_ns - t0_ns, 1000U),
-+		 wc27_burst_buf[0], wc27_burst_buf[1], wc27_burst_buf[2], wc27_burst_buf[3]);
++		 first[0], first[1], first[2], first[3]);
 +	if (reaped < n_frames) {
 +		u32 t = wc27_rx_tail;
 +		dev_info(mdev->dev,
@@ -2197,48 +2264,152 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	return -ENOMEM;
 +}
 +
++/* Copy out part of a long burst. Needs only pool->lock, so the other pool can capture meanwhile. */
++static ssize_t wc27_long_read(struct mt792x_dev *dev, struct wc27_pool *pool,
++			      char __user *ubuf, size_t count, loff_t *ppos)
++{
++	size_t bytes = (size_t)pool->filled * 8192U, pos = *ppos, copied = 0, avail;
++
++	avail = pos < bytes ? min_t(size_t, count, bytes - pos) : 0;
++	while (copied < avail) {
++		u32 n = (u32)((pos + copied) >> 13), off = (u32)((pos + copied) & 8191U);
++		size_t len = min_t(size_t, avail - copied, 8192U - off);
++
++		wc27_pool_sync(dev, pool, n, true);
++		if (copy_to_user(ubuf + copied, (const u8 *)pool->slot[n] + off, len))
++			return -EFAULT;
++		copied += len;
++	}
++	*ppos = pos + copied;
++	return copied;
++}
++
++/* `mapped` counts the areas that show the pool. The kernel opens and closes extra ones when a mapping
++ * is split or moved, also when it then refuses the move.
++ *
++ * Both run under mmap_lock, so they must not take pool->lock (a read faults while holding that one).
++ */
++static void wc27_vm_open(struct vm_area_struct *vma)
++{
++	struct wc27_pool *pool = vma->vm_private_data;
++
++	atomic_inc(&pool->mapped);
++}
++
++static void wc27_vm_close(struct vm_area_struct *vma)
++{
++	struct wc27_pool *pool = vma->vm_private_data;
++
++	atomic_dec_return_release(&pool->mapped);
++}
++
++static const struct vm_operations_struct wc27_vm_ops = {
++	.open = wc27_vm_open,
++	.close = wc27_vm_close,
++};
++
++/* Map the long burst this file handle holds, read-only and without copying it. Reading 640 MB/s out
++ * through copy_to_user() while the next burst is captured costs that burst samples.
++ */
++static int wc27_iq_burst_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	size_t bytes = vma->vm_end - vma->vm_start;
++	struct mt792x_dev *dev;
++	struct wc27_pool *pool;
++	u32 i, n = bytes >> 13;
++	int ret;
++
++	if (vma->vm_pgoff || (bytes & 8191U) || (vma->vm_flags & (VM_WRITE | VM_MAYWRITE)))
++		return -EINVAL;
++	ret = debugfs_file_get(file->f_path.dentry);
++	if (ret)
++		return ret;
++	dev = READ_ONCE(wc_sdr_dev);
++	pool = wc27_pool_of(file, false);
++	ret = -ENODATA;
++	if (!dev || !pool)
++		goto out;
++	ret = -EAGAIN;
++	if (!mutex_trylock(&pool->lock)) /* see wc27_vm_close() for the lock order */
++		goto out;
++	ret = -ENODATA;
++	if (!n || n > pool->filled)
++		goto unlock;
++	ret = -EBUSY;
++	if (atomic_cmpxchg(&pool->mapped, 0, 1))
++		goto unlock;
++	vm_flags_mod(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP, VM_MAYEXEC);
++	for (i = 0; i < n; i++) {
++		wc27_pool_sync(dev, pool, i, true);
++		ret = remap_pfn_range(vma, vma->vm_start + i * 8192UL,
++				      page_to_pfn(virt_to_page(pool->slot[i])), 8192U,
++				      vma->vm_page_prot);
++		if (ret) {
++			atomic_set(&pool->mapped, 0);
++			goto unlock;
++		}
++	}
++	vma->vm_private_data = pool;
++	vma->vm_ops = &wc27_vm_ops;
++unlock:
++	mutex_unlock(&pool->lock);
++out:
++	debugfs_file_put(file->f_path.dentry);
++	return ret;
++}
++
++/* Reading at offset 0 captures a burst; reading on (or mapping the file) returns all of it. A long
++ * burst stays in the buffers of its own file handle, so with several handles one can capture while
++ * the bursts of the others are still in use.
++ */
 +static ssize_t wc27_iq_burst_read(struct file *file, char __user *ubuf,
 +				  size_t count, loff_t *ppos)
 +{
++	struct mt792x_dev *dev = READ_ONCE(wc_sdr_dev);
++	struct wc27_pool *pool = NULL;
 +	ssize_t ret;
 +
-+	if (!wc_sdr_dev)
++	if (!dev)
 +		return -ENODEV;
++	if (*ppos > 0) {
++		pool = wc27_pool_of(file, false);
++		if (pool) {
++			mutex_lock(&pool->lock);
++			if (pool->filled) {
++				ret = wc27_long_read(dev, pool, ubuf, count, ppos);
++				mutex_unlock(&pool->lock);
++				return ret;
++			}
++			mutex_unlock(&pool->lock);
++		}
++	}
 +	mutex_lock(&wc27_burst_lock);
 +	if (*ppos == 0) {
-+		int cap_ret = is_mt7927(&wc_sdr_dev->mt76) ?
-+			      wc27_capture_burst(wc_sdr_dev) :
-+			      wc25_capture_burst(wc_sdr_dev);
++		int cap_ret;
++
++		pool = wc27_pool_of(file, true);
++		if (pool)
++			mutex_lock(&pool->lock);
++		cap_ret = is_mt7927(&dev->mt76) ? wc27_capture_burst(dev, pool) :
++						  wc25_capture_burst(dev, pool);
++		if (!cap_ret && pool && pool->filled) {
++			mutex_unlock(&wc27_burst_lock);
++			ret = wc27_long_read(dev, pool, ubuf, count, ppos);
++			mutex_unlock(&pool->lock);
++			return ret;
++		}
++		if (pool)
++			mutex_unlock(&pool->lock);
 +		if (cap_ret) {
 +			mutex_unlock(&wc27_burst_lock);
 +			return cap_ret;
 +		}
 +	}
-+	if (wc27_long_filled) {
-+		size_t pos = *ppos, copied = 0, avail;
-+
-+		avail = pos < wc27_burst_bytes ? min_t(size_t, count, wc27_burst_bytes - pos) : 0;
-+		ret = 0;
-+		while (copied < avail) {
-+			u32 n = (u32)((pos + copied) >> 13), off = (u32)((pos + copied) & 8191U);
-+			size_t len = min_t(size_t, avail - copied, 8192U - off);
-+
-+			dma_sync_single_for_cpu(wc_sdr_dev->mt76.dev, wc27_long_dma[n], 8192U, DMA_FROM_DEVICE);
-+			if (copy_to_user(ubuf + copied, (const u8 *)wc27_long_slot[n] + off, len)) {
-+				ret = -EFAULT;
-+				break;
-+			}
-+			copied += len;
-+		}
-+		if (!ret) {
-+			*ppos = pos + copied;
-+			ret = copied;
-+		}
-+	} else if (wc27_direct_ring) {
++	if (wc27_direct_ring) {
 +		loff_t pos = *ppos;
 +		size_t avail, copied = 0;
-+		struct mt76_dev *mdev = &wc_sdr_dev->mt76;
-+		const struct mt76_bus_ops *ops = wc_sdr_dev->bus_ops;
++		struct mt76_dev *mdev = &dev->mt76;
++		const struct mt76_bus_ops *ops = dev->bus_ops;
 +
 +		if (pos < 0) {
 +			ret = -EINVAL;
@@ -2292,10 +2463,42 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	return ret;
 +}
 +
++/* The file is created "unsafe" because debugfs does not forward mmap; this is its usual guard. */
++static ssize_t wc27_iq_burst_guarded_read(struct file *file, char __user *ubuf,
++					  size_t count, loff_t *ppos)
++{
++	ssize_t ret = debugfs_file_get(file->f_path.dentry);
++
++	if (ret)
++		return ret;
++	ret = wc27_iq_burst_read(file, ubuf, count, ppos);
++	debugfs_file_put(file->f_path.dentry);
++	return ret;
++}
++
++static int wc27_iq_burst_release(struct inode *inode, struct file *file)
++{
++	struct wc27_pool *pool;
++
++	mutex_lock(&wc27_burst_lock);
++	pool = wc27_pool_of(file, false);
++	if (pool) {
++		mutex_lock(&pool->lock);
++		if (pool->cnt && wc_sdr_dev)
++			wc27_long_free(wc_sdr_dev, pool);
++		mutex_unlock(&pool->lock);
++		WRITE_ONCE(pool->owner, NULL);
++	}
++	mutex_unlock(&wc27_burst_lock);
++	return 0;
++}
++
 +static const struct file_operations wc27_iq_burst_fops = {
 +	.owner = THIS_MODULE,
 +	.open = simple_open,
-+	.read = wc27_iq_burst_read,
++	.release = wc27_iq_burst_release,
++	.read = wc27_iq_burst_guarded_read,
++	.mmap = wc27_iq_burst_mmap,
 +	.llseek = default_llseek,
 +};
 +
@@ -3006,13 +3209,17 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +static void wc_sdr_create_debugfs(struct mt792x_dev *dev)
 +{
++	struct dentry *burst;
++
 +	if (wc_iq_dentry)
 +		return;
 +	wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL);
 +	debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL,
 +				 &wc_iq_live_fops, sizeof(wc_iq_buf));
-+	debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL,
-+				 &wc27_iq_burst_fops, WC27_LONG_MAX_CHUNKS * 8192U);
++	burst = debugfs_create_file_unsafe("iq_burst", 0444, wc_iq_dentry, NULL,
++					   &wc27_iq_burst_fops);
++	if (!IS_ERR(burst))
++		i_size_write(d_inode(burst), WC27_LONG_MAX_CHUNKS * 8192U);
 +	debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops);
 +	debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops);
 +	debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL,
@@ -3193,7 +3400,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +2312,106 @@
+@@ -45,9 +2519,114 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  
@@ -3245,6 +3452,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev)
 +{
++	u32 i;
++
 +	if (wc_sdr_dev == dev)
 +		wc_sdr_dev = NULL;
 +	debugfs_remove_recursive(wc_iq_dentry);
@@ -3253,7 +3462,13 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	vfree(wc27_burst_buf);
 +	wc27_burst_buf = NULL;
 +	wc27_burst_bytes = 0;
-+	wc27_long_free(dev);
++	for (i = 0; i < ARRAY_SIZE(wc27_pools); i++) {
++		mutex_lock(&wc27_pools[i].lock);
++		if (atomic_read(&wc27_pools[i].mapped)) /* take the pages away before they are freed */
++			unmap_mapping_range(wc27_pools[i].owner->f_mapping, 0, 0, 1);
++		wc27_long_free(dev, &wc27_pools[i]);
++		mutex_unlock(&wc27_pools[i].lock);
++	}
 +	if (wc27_rx_desc) {
 +		u32 desc_cnt = wc_dma_desc_cnt ? wc_dma_desc_cnt :
 +			       (is_mt7927(&dev->mt76) ? WC27_DMA_RING_CNT : WC25_DMA_RING_CNT);

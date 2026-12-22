@@ -963,6 +963,12 @@ static void run_cck_tests(void) {
     printf("  Clause 16 CCK (5.5/11 Mbps, long/short, SERVICE LE, AWGN, 2x2 dedup): ALL PASSED\n");
 }
 
+static void on_header(const wc_ofdm_frame_t *f, void *user) {
+    if (!f->header_only) return;
+    assert(f->mpdu_len == 24u && f->mpdu[0] == 0x80);
+    ((rx_log_t *)user)->count++;
+}
+
 /* Long recordings are decoded in short chunks. Whatever the position of a packet relative to the
  * chunks, it must be decoded exactly once, and beacons-only must drop everything else. */
 static void run_stream_tests(void) {
@@ -999,6 +1005,22 @@ static void run_stream_tests(void) {
     size_t only = wc_ofdm_process_cf32(ctx, wb_r, wb_i, n20 * M, 0u, 6185, -95.0f, NULL, NULL);
     printf("  %d packets, %d of them beacons: decoded %zu, beacons-only %zu\n", sent, beacons, all, only);
     assert(sent > 8 && all == (size_t)sent && only == (size_t)beacons);
+
+    /* 3 us of saturation in the body of the first beacon (an AGC step does this on the MT7927): the
+     * body is lost, the header still names the network. Damage inside the header must not. */
+    float *keep = (float *)malloc(n20 * M * sizeof(float));
+    assert(keep);
+    memcpy(keep, wb_r, n20 * M * sizeof(float));
+    for (int pass = 0; pass < 2; pass++) {
+        size_t hit = (37u + 400u + (pass ? 6u : 14u) * 80u) * M;
+        for (size_t k = hit; k < hit + 480u; k++) wb_r[k] = (k & 64u) ? 8000.0f : -8000.0f;
+        rx_log_t log = { 0 };
+        size_t n = wc_ofdm_process_cf32(ctx, wb_r, wb_i, n20 * M, 0u, 6185, -95.0f, on_header, &log);
+        printf("  damaged %s: %zu delivered, %d by header alone\n", pass ? "header" : "body", n, log.count);
+        assert(pass ? n == (size_t)beacons - 1u && log.count == 0 : n == (size_t)beacons && log.count == 1);
+        memcpy(wb_r, keep, n20 * M * sizeof(float));
+    }
+    free(keep);
 
     /* A steady tone on the channel must not hide a beacon or be taken for one. */
     for (size_t k = 0; k < n20 * M; k++) {

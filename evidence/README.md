@@ -8,3 +8,4 @@ All evidence files must be scrubbed of private lab identifiers (IPs, hostnames, 
 
 - [a9000-usb2-usb3-2026-12-14.md](a9000-usb2-usb3-2026-12-14.md) — NETGEAR A9000 (`0846:9072`, MT7925U) USB 2 gated scan (40 Msps single-chain 4 B/sample + per-dwell FFT gating) and USB 3 SuperSpeed ungated regression across 20/40/80/160 Msps and 2.4/5/6 GHz.
 - [mt7927-ble-802154-reception-2026-12-22.md](mt7927-ble-802154-reception-2026-12-22.md) — MT7927 Bluetooth LE advertising and IEEE 802.15.4 reception: counts per channel beside an ordinary Bluetooth adapter, weakest decodable level, listening share, and two known faults.
+- [mt7927-fast-bssid-scan-2026-12-22.md](mt7927-fast-bssid-scan-2026-12-22.md) — MT7927 scan of all 5/6 GHz channels from raw IQ in 1.57 s beside a 25.5 s passive scan on the same card: networks found by signal level, late chunks, and what is untested on MT7925.
