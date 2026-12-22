@@ -1,12 +1,44 @@
 /* SPDX-License-Identifier: MIT
- * Clean-room BLE 1M (LE 1M PHY, 1 Mbps GFSK) advertising channel demodulator
- * for wideband (20/40/80/160 Msps) 2.4 GHz IQ captures.
  *
- * GFSK demodulation pipeline (baseband channel filtering, FM phase-step
- * discriminator, 5-sample integrate-and-dump across symbol phases, access
- * address correlation, LFSR dewhitening, and 24-bit CRC verification) is
- * attributed to Flipper Devices / Yury-MonZon's ble.rs algorithm
- * (flipperdevices/flipctl-apps, MIT License).
+ * Bluetooth LE 1M advertising channel demodulator for wideband 2.4 GHz IQ captures.
+ * Derived in part from apps/radio-detector/src/ble.rs in
+ * https://github.com/flipperdevices/flipctl-apps, commit
+ * 1952acf9adc9552595fc0fc257f579946d02c83f ("apps: Add Radio Detector", by Yury MonZon).
+ * This is not a clean-room implementation.
+ *
+ * From that file: the decoder for one channel at 5 Msps. That is the 17-tap channel
+ * filter's place in the chain, the phase step read as frequency, the five-sample sum per
+ * bit on five symbol phases, the search for the advertising access address, the slicing
+ * level midway between the address's ones and zeros, dewhitening, the CRC check, and the
+ * reading of the advertiser's address, name and company. It was rewritten from Rust to C.
+ *
+ * Written for this kit: tuning and decimation from 20/40/80/160 Msps, the Kaiser filters,
+ * work on whole buffers, one tolerated bit error in the access address, removal of repeat
+ * detections, TX power and manufacturer bytes, and the C interface.
+ *
+ * The upstream file has no notice of its own. The LICENSE of its repository reads:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2026 Flipper Devices
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
  */
 #ifndef WC_BLE_DEMOD_H
 #define WC_BLE_DEMOD_H

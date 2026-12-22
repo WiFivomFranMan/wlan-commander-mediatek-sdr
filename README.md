@@ -60,6 +60,7 @@ ctest --test-dir build/mt7921 --output-on-failure
 
 Top-level code is **MIT** unless marked otherwise:
 - `third_party/birriasdr/` — MIT with BSD-3-Clause-Clear mt76-derived files (see `third_party/birriasdr/NOTICE`).
+- `sensors/mt7925/wc_ble_demod.{c,h}` — MIT, derived in part from Flipper Devices' `flipctl-apps`; its copyright and permission notice is in both files.
 - `gpl/` — **GPL-2.0** (and `GPL-2.0 WITH Linux-syscall-note` for `w1700k_sdr.h`), strictly isolated from MIT/BSD code.
 - Stock MediaTek firmware binaries are **never committed**; `firmware/fetch-firmware.sh` fetches unmodified images directly from `linux-firmware` under `LICENCE.mediatek`.
 
