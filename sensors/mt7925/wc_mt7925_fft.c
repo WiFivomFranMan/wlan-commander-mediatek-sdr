@@ -626,6 +626,60 @@ static int window_reaches(uint16_t center_mhz, uint16_t rate_msps, double mhz, d
     return fabs(mhz - (double)center_mhz) + half_mhz <= (double)rate_msps / 2.0 + 1e-6;
 }
 
+/* Time captured in one window since the last coverage record. */
+struct listen_win {
+    uint16_t mhz;
+    uint16_t rate_msps;
+    double air_s;
+};
+
+/* Whole percent of span_s spent on the least-heard of the channels centred on mhz[],
+ * leaving out channels no window reaches. 0 when none is reached; otherwise at least 1. */
+static unsigned least_heard_percent(const struct listen_win *w, int n_win, double span_s,
+                                    const double *mhz, int n_ch, double half_mhz) {
+    double least = -1.0;
+    for (int c = 0; c < n_ch; c++) {
+        double air = 0.0;
+        int reached = 0;
+        for (int i = 0; i < n_win; i++) {
+            if (!window_reaches(w[i].mhz, w[i].rate_msps, mhz[c], half_mhz)) continue;
+            reached = 1;
+            air += w[i].air_s;
+        }
+        if (reached && (least < 0.0 || air < least)) least = air;
+    }
+    if (least < 0.0 || !(span_s > 0.0)) return 0u;
+    double pct = floor(100.0 * least / span_s);
+    return pct < 1.0 ? 1u : pct > 100.0 ? 100u : (unsigned)pct;
+}
+
+/* How much of the time each running decoder really listened. Capturing and decoding take turns, so
+ * this is well below what the list of windows suggests. Returns 0 when there is nothing to report. */
+static int format_coverage_json(const struct listen_win *w, int n_win, double span_s, uint64_t ts_us,
+                                int ble, int zigbee, int csi, char *buf, size_t cap) {
+    static const double kBle[3] = { 2402.0, 2426.0, 2480.0 };
+    double zb[16], centers[MAX_HOPS];
+    for (int i = 0; i < 16; i++) zb[i] = 2405.0 + 5.0 * i;
+    for (int i = 0; i < n_win; i++) centers[i] = w[i].mhz;
+    const struct { const char *kind; unsigned pct; } items[3] = {
+        { "ble_adv", ble ? least_heard_percent(w, n_win, span_s, kBle, 3, 1.0) : 0u },
+        { "ieee802154", zigbee ? least_heard_percent(w, n_win, span_s, zb, 16, 1.5) : 0u },
+        { "csi", csi ? least_heard_percent(w, n_win, span_s, centers, n_win, 0.0) : 0u },
+    };
+    int pos = snprintf(buf, cap, "{\"kind\":\"coverage\",\"ts_us\":%llu,\"items\":[", (unsigned long long)ts_us);
+    int n_items = 0;
+    for (int i = 0; i < 3; i++) {
+        if (items[i].pct == 0u) continue;
+        if (pos < 0 || (size_t)pos >= cap) return -1;
+        pos += snprintf(buf + pos, cap - (size_t)pos, "%s{\"kind\":\"%s\",\"listen_percent\":%u}",
+                        n_items++ ? "," : "", items[i].kind, items[i].pct);
+    }
+    if (n_items == 0) return 0;
+    if (pos < 0 || (size_t)pos >= cap) return -1;
+    pos += snprintf(buf + pos, cap - (size_t)pos, "]}");
+    return ((size_t)pos < cap) ? pos : -1;
+}
+
 struct demod_emit_ctx {
     struct iq_pipe *pipe;
     int *write_err;
@@ -1980,6 +2034,9 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
 
     int hops_done = 0, sweeps = 0, hop_idx = 0, failed = 0;
     uint64_t hop_seq = 0;
+    struct listen_win wins[MAX_HOPS];
+    for (int i = 0; i < n_hops; i++) wins[i] = (struct listen_win){ plans[i].mhz, plans[i].rate_msps, 0.0 };
+    double wins_since = now_s();
 
     while (!g_stop && (dur <= 0.0 || (now_s() - s0) < dur)) {
         const struct hop_plan *hp = &plans[hop_idx];
@@ -2044,6 +2101,7 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
             sl->hop_idx = hop_idx;
             sl->hop_cal = hop_cal;
             sl->squelch_lin = hp->squelch_lin;
+            wins[hop_idx].air_s += (double)sl->n_samp / ((double)hp->rate_msps * 1e6);
 
             pthread_mutex_lock(&pipe.mu);
             sl->ready = 1;
@@ -2055,7 +2113,23 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
 
         hops_done++;
         hop_idx++;
-        if (hop_idx >= n_hops) { hop_idx = 0; sweeps++; }
+        if (hop_idx >= n_hops) {
+            hop_idx = 0;
+            sweeps++;
+            double now = now_s();
+            if ((ble_demod || zigbee_demod || csi_mode) && now - wins_since >= 5.0) {
+                char line[256];
+                int jlen = format_coverage_json(wins, n_hops, now - wins_since, wall_us(),
+                                                ble_demod, zigbee_demod, csi_mode, line, sizeof(line));
+                if (jlen > 0) {
+                    int werr = 0;
+                    if (events_fp) fprintf(events_fp, "%s\n", line);
+                    emit_pipe_mux_event(&pipe, line, (size_t)jlen, &werr);
+                }
+                for (int i = 0; i < n_hops; i++) wins[i].air_s = 0.0;
+                wins_since = now;
+            }
+        }
     }
 
     /* Cleanly flush queued slot(s) and join worker thread */
@@ -2424,6 +2498,18 @@ static int selftest(void) {
         bpkt.name[sizeof(bpkt.name) - 1u] = '\0';
         bpkt.has_name = 1u;
         if (format_ble_event_json(&bpkt, jbuf, sizeof(jbuf)) <= 0) return 56;
+
+        /* Three windows at 0.33 s each in 3 s: ch 14, 15 and 16 are heard in two of them, ch 11 in one */
+        const struct listen_win wins[3] = { { 2412u, 40u, 0.33 }, { 2436u, 40u, 0.33 }, { 2472u, 40u, 0.36 } };
+        if (format_coverage_json(wins, 3, 3.0, 7ULL, 1, 1, 0, jbuf, sizeof(jbuf)) <= 0 ||
+            strcmp(jbuf, "{\"kind\":\"coverage\",\"ts_us\":7,\"items\":[{\"kind\":\"ble_adv\",\"listen_percent\":11},"
+                         "{\"kind\":\"ieee802154\",\"listen_percent\":11}]}") != 0) return 57;
+        if (format_coverage_json(wins, 3, 300.0, 7ULL, 1, 0, 0, jbuf, sizeof(jbuf)) <= 0 ||
+            strstr(jbuf, "\"listen_percent\":1}") == NULL) return 58;
+        const struct listen_win five = { 5180u, 40u, 1.0 };
+        if (format_coverage_json(&five, 1, 3.0, 7ULL, 1, 1, 0, jbuf, sizeof(jbuf)) != 0) return 59;
+        if (format_coverage_json(&five, 1, 3.0, 7ULL, 0, 0, 1, jbuf, sizeof(jbuf)) <= 0 ||
+            strstr(jbuf, "{\"kind\":\"csi\",\"listen_percent\":33}") == NULL) return 60;
 
         strcpy(jbuf, "{\"kind\":\"csi\"}");
         uint8_t ev_pkt[512];

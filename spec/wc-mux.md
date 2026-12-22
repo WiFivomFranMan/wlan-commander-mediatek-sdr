@@ -170,13 +170,23 @@ Optional per-hop structured metadata record emitted immediately before a dwell's
 - `level_unit` MUST be `"dbfs"` unless `calibration_id` references a measured entry in `spec/calibration.json` (in which case `"dbm_cal"` is permitted).
 
 ### Type 7 — `TYPE_EVENT` (Live Sideband NDJSON Event)
-Emitted on `--mux-stdout` during active sideband sessions (`--csi`, `--ble-demod`, `--zigbee-demod`). Payload is a single compact UTF-8 JSON object matching the `--events-json` NDJSON schema (`"kind"` in `{"ble", "zigbee", "csi"}`), with `payload_len <= 262,144` and **no trailing newline**:
+Emitted on `--mux-stdout` during active sideband sessions (`--csi`, `--ble-demod`, `--zigbee-demod`). Payload is a single compact UTF-8 JSON object matching the `--events-json` NDJSON schema (`"kind"` in `{"ble", "zigbee", "csi", "coverage"}`), with `payload_len <= 262,144` and **no trailing newline**:
 
 ```json
 {"kind":"ble","ts_us":123456,"ch":37,"mhz":2402,"pdu":0,"addr":"02:11:22:33:44:55","random":true,"rssi_dbm":-62,"name":"Beacon","mfg_id":76}
 ```
 - A name from the air is made valid UTF-8: a byte that is not becomes U+FFFD.
 - `zigbee` events carry `"secured"`: the Security Enabled bit of the frame control field.
+- Only packets whose CRC or FCS passed are sent.
+
+About every 5 s, at the end of a pass over the windows, one record says how much of the time each running decoder really listened:
+
+```json
+{"kind":"coverage","ts_us":123456,"items":[{"kind":"ble_adv","listen_percent":11},{"kind":"ieee802154","listen_percent":11}]}
+```
+- `listen_percent` is measured since the last such record: whole percent, at least 1, for the least-heard channel that any window reaches. Item kinds are those of the `signals` block in section 4.
+- Capturing and decoding take turns, so this is well below what the list of windows suggests. Consumers MUST show this figure and not work one out from the windows.
+- Consumers skip kinds they do not know.
 - Empty payloads, non-JSON-object payloads, or payloads containing `\r` / `\n` MUST be refused.
 
 ---
