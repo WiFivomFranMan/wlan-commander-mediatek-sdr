@@ -209,4 +209,19 @@ Mode helpers output a single JSON object describing active radio mode and hardwa
   "wideband_320mhz_sdr": false
 }
 ```
+A helper that can decode more than Wi-Fi from the samples adds a `signals` block (shortened here):
+```json
+{
+  "signals": {"version": 1, "items": [
+    {"kind": "ble_adv", "channels": [37, 38, 39], "with": ["spectrum", "ieee802154", "csi"],
+     "level": "estimated", "listen_percent": 2, "weakest_dbm": -77}
+  ]}
+}
+```
+- Kinds: `spectrum`, `wifi_iq`, `ble_adv`, `ieee802154`, `csi`. A kind that is not listed is not supported. Consumers skip kinds they do not know.
+- `with`: functions that can run in the same session.
+- `level`: `calibrated`, `estimated` or `relative`.
+- `listen_percent` and `weakest_dbm` are measurements recorded under `evidence/`, taken with every decoder on. They are left out when not measured. While a session runs, its `coverage` events (type 7) carry the actual share.
+- `weakest_dbm`: the weakest level at which about half the packets still decode. Weaker ones are mostly missed.
+
 SDR mode is **never enabled at boot**; switching modes requires explicit operator/consumer action and refuses associated stations or active capture users.

@@ -1,6 +1,6 @@
 # MT7925 / MT7927 Wideband SDR Sensor Helpers
 
-Clean-room Linux sensor-side helpers for PCIe MediaTek MT7925 (`14c3:7925`, `160 MHz`) and MT7927 / MT6639 (`14c3:7927`, `14c3:6639`, `14c3:0738`, `160` & `320 MHz`) wideband 14-bit IQ capture and zero-reboot switching between stock Wi-Fi 7 monitor mode and SDR mode.
+Linux sensor-side helpers for PCIe MediaTek MT7925 (`14c3:7925`, `160 MHz`) and MT7927 / MT6639 (`14c3:7927`, `14c3:6639`, `14c3:0738`, `160` & `320 MHz`) wideband 14-bit IQ capture and zero-reboot switching between stock Wi-Fi 7 monitor mode and SDR mode.
 
 ## Files
 - `wc_mt7925_fft.c` — Zero-dependency C ARM64 1024-pt Hann-windowed FFT & `"WC"` binary mux streamer (`Type 2` FFT + `Type 3` Stats).
@@ -10,7 +10,7 @@ Clean-room Linux sensor-side helpers for PCIe MediaTek MT7925 (`14c3:7925`, `160
   - Supports fast multi-hop 2.4 / 5 / 6 GHz wideband sweeping (`--sweep 2g | 5g | 6g | 5g6g | tri` or `--hops f1,f2,...`) via direct in-kernel RF SPI (`/sys/kernel/debug/wc_mt7925_sdr/freq` with VCO PLL lock verification on `0xca4`; fallback to `--iface` / `iw` when `freq` is absent).
   - Removes per-frame IQ DC mean before FFT and linearly interpolates the 7-bin center DC/LO skirt (`509..515`) anchored on the medians of `505..508` and `516..519`.
   - Applies band-appropriate dBm estimated calibration offsets (`-88.3 dB` for 2.4 GHz, `-94.5..-97.8 dB` across 5/6 GHz; override with `--cal-db` or `--raw-db`).
-- `wc-mt7925-mode` — Zero-reboot mode switcher (`status | sdr | wifi7`) supporting MT7925 (`20|40|80|160 MHz`) and MT7927 (`20|40|80|160|320 MHz`), reporting JSON capability status (`wideband_160mhz_sdr`, `wideband_320mhz_sdr`, `chip`, `mode`, `phy`). Reports `wideband_320mhz_sdr: true` on MT7927 (hardware-proven 320 Msps 6 GHz complex 14-bit IQ via `UNI_CMD 0x30` `bw=4`, `NFFT=2048` at 156.25 kHz RBW) and `false` on MT7925.
+- `wc-mt7925-mode` — Zero-reboot mode switcher (`status | sdr | wifi7`) supporting MT7925 (`20|40|80|160 MHz`) and MT7927 (`20|40|80|160|320 MHz`), reporting JSON capability status (`wideband_160mhz_sdr`, `wideband_320mhz_sdr`, `chip`, `mode`, `phy`), and on the MT7927 the `signals` block of `spec/wc-mux.md` section 4. Reports `wideband_320mhz_sdr: true` on MT7927 (hardware-proven 320 Msps 6 GHz complex 14-bit IQ via `UNI_CMD 0x30` `bw=4`, `NFFT=2048` at 156.25 kHz RBW) and `false` on MT7925.
 
 ## Qualification and driver provenance
 
@@ -61,6 +61,9 @@ Type 3 (Stats):   16B reserved | bytes_per_sec (u32)
 
 # Stream fast 10-hop 5+6 GHz (1600 MHz span) 160 MHz wideband sweeps (~5.3 sweeps/sec)
 /usr/local/bin/wc-mt7925-fft --mux-stdout --sweep 5g6g --span 160 --duration 0
+
+# Decode Bluetooth LE advertising and IEEE 802.15.4 beside the spectrum, one JSON line per packet
+/usr/local/bin/wc-mt7925-fft --ble-demod --zigbee-demod --centers 2412,2436,2472 --span 40 --events-json events.ndjson --duration 60 > /dev/null
 
 # Switch cleanly back to stock Wi-Fi 7 monitor mode (zero reboot)
 /usr/local/bin/wc-mt7925-mode wifi7

@@ -89,8 +89,14 @@ case "$cmd" in
     fi
     mimo_2x2="$cont_iq"
     cross_spectrum="$cont_iq"
-    printf "{\"wideband_160mhz_sdr\":%s,\"wideband_320mhz_sdr\":%s,\"continuous_iq\":%s,\"continuous_iq_max_msps\":%d,\"mimo_2x2\":%s,\"cross_spectrum\":%s,\"bands_ghz\":%s,\"supports_6ghz\":%s,\"chip\":\"%s\",\"mode\":\"%s\",\"phy\":\"%s\",\"iq_path\":\"%s\",\"fft_bin\":\"%s\"}\n" \
-      "$has_sdr" "$has_320" "$cont_iq" "$cont_iq_msps" "$mimo_2x2" "$cross_spectrum" "$bands_json" "$supports_6ghz" "$chip" "$mode" "$phy" "$IQ_PATH" "$FFT_BIN"
+    # What can be decoded beside the spectrum. Only the MT7927 has been measured (evidence/), so only it says so.
+    # The two numbers are measured with every decoder on, over the windows 2412, 2436 and 2472 MHz at 40 Msps.
+    signals=""
+    if [ "$has_sdr" = "true" ] && [ "$IS_MT7927" = "1" ]; then
+      signals=',"signals":{"version":1,"items":[{"kind":"ble_adv","channels":[37,38,39],"with":["spectrum","ieee802154","csi"],"level":"estimated","listen_percent":2,"weakest_dbm":-77},{"kind":"ieee802154","channels":[11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26],"with":["spectrum","ble_adv","csi"],"level":"estimated","listen_percent":2,"weakest_dbm":-81},{"kind":"csi","with":["spectrum","ble_adv","ieee802154"],"level":"estimated"}]}'
+    fi
+    printf "{\"wideband_160mhz_sdr\":%s,\"wideband_320mhz_sdr\":%s,\"continuous_iq\":%s,\"continuous_iq_max_msps\":%d,\"mimo_2x2\":%s,\"cross_spectrum\":%s,\"bands_ghz\":%s,\"supports_6ghz\":%s,\"chip\":\"%s\",\"mode\":\"%s\",\"phy\":\"%s\",\"iq_path\":\"%s\",\"fft_bin\":\"%s\"%s}\n" \
+      "$has_sdr" "$has_320" "$cont_iq" "$cont_iq_msps" "$mimo_2x2" "$cross_spectrum" "$bands_json" "$supports_6ghz" "$chip" "$mode" "$phy" "$IQ_PATH" "$FFT_BIN" "$signals"
     ;;
   sdr)
     require_idle_helpers
