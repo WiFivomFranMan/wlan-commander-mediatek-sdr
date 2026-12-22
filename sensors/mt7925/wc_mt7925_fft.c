@@ -654,6 +654,27 @@ struct ble_emit_ctx {
     int *write_err;
 };
 
+/* Length of the well-formed UTF-8 sequence at p (Unicode Table 3-7), or 0. p is NUL-terminated. */
+static size_t utf8_seq_len(const unsigned char *p) {
+    unsigned char c = p[0], lo = 0x80u, hi = 0xBFu;
+    size_t len;
+    if (c < 0x80u) return 1u;
+    if (c >= 0xC2u && c <= 0xDFu) len = 2u;
+    else if (c >= 0xE0u && c <= 0xEFu) {
+        len = 3u;
+        if (c == 0xE0u) lo = 0xA0u;      /* overlong */
+        else if (c == 0xEDu) hi = 0x9Fu; /* surrogates */
+    } else if (c >= 0xF0u && c <= 0xF4u) {
+        len = 4u;
+        if (c == 0xF0u) lo = 0x90u;      /* overlong */
+        else if (c == 0xF4u) hi = 0x8Fu; /* above U+10FFFF */
+    } else return 0u;
+    if (p[1] < lo || p[1] > hi) return 0u;
+    for (size_t i = 2u; i < len; i++) if ((p[i] & 0xC0u) != 0x80u) return 0u;
+    return len;
+}
+
+/* Quote text from the air as a JSON string. Bytes that are not UTF-8 become U+FFFD. */
 static int json_escape_str(const char *src, char *dst, size_t cap) {
     if (!src || !dst || cap < 3u) return -1;
     size_t pos = 0u;
@@ -674,6 +695,18 @@ static int json_escape_str(const char *src, char *dst, size_t cap) {
             snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned)c);
             esc = ubuf;
             elen = 6u;
+        } else if (c >= 0x80u) {
+            size_t len = utf8_seq_len(p);
+            if (len == 0u) {
+                esc = "\\ufffd";
+                elen = 6u;
+            } else {
+                if (pos + len + 2u > cap) return -1;
+                memcpy(dst + pos, p, len);
+                pos += len;
+                p += len - 1u;
+                continue;
+            }
         }
         if (esc) {
             if (pos + elen + 2u > cap) return -1;
@@ -2364,6 +2397,25 @@ static int selftest(void) {
         if (format_csi_event_json(&crep, jbuf, sizeof(jbuf)) <= 0) return 48;
         if (strstr(jbuf, "\"aoa_deg\":null,\"aoa_conf\":null}") == NULL) return 49;
 
+        /* Names from the air: well-formed UTF-8 passes, every other byte becomes U+FFFD */
+        static const struct { const char *in, *out; } kNames[] = {
+            { "Caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80", "\"Caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\"" },
+            { "a\xFF" "b", "\"a\\ufffdb\"" },
+            { "\xC0\xAF", "\"\\ufffd\\ufffd\"" },
+            { "\xED\xA0\x80", "\"\\ufffd\\ufffd\\ufffd\"" },
+            { "\xF4\x90\x80\x80", "\"\\ufffd\\ufffd\\ufffd\\ufffd\"" },
+            { "cut\xE2\x82", "\"cut\\ufffd\\ufffd\"" },
+        };
+        for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
+            if (json_escape_str(kNames[i].in, jbuf, sizeof(jbuf)) < 0 || strcmp(jbuf, kNames[i].out) != 0) return 55;
+        }
+        /* The longest name the decoder keeps still fits when every byte has to be replaced */
+        memset(bpkt.name, 0xFF, sizeof(bpkt.name) - 1u);
+        bpkt.name[sizeof(bpkt.name) - 1u] = '\0';
+        bpkt.has_name = 1u;
+        if (format_ble_event_json(&bpkt, jbuf, sizeof(jbuf)) <= 0) return 56;
+
+        strcpy(jbuf, "{\"kind\":\"csi\"}");
         uint8_t ev_pkt[512];
         char ev_err[128];
         wc_mux_record_info_t ev_info;
