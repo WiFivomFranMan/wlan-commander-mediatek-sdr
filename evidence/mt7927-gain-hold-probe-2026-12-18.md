@@ -4,6 +4,10 @@
 **Firmware:** Stock WM RAM (`WIFI_RAM_CODE_MT6639_2_1.bin`, build `____000000`, timestamp `20260414134255`)
 **Taint:** `/proc/sys/kernel/tainted` remained `5120` before, during, and after all SDR probes and restoration to `wifi7` mode.
 
+> **Corrected 2026-12-22:** two registers this probe did not try, `0x83000124[27:24]` and
+> `0x83100124[27:24]`, do stop the gain updates, at whatever gain is current. See
+> [mt7927-receive-blanking-2026-12-22.md](mt7927-receive-blanking-2026-12-22.md).
+
 ## 1. Summary
 
 1. **Full PHY/RF gain-hold via direct MMIO or `RF` register writes is NOT viable under stock WM firmware.** Stock WM firmware (`WIFI_RAM_CODE_MT6639_2_1.bin`) continuously overwrites Band 0 and Band 1 `RF` AGC/LNA registers (`0x739..0x73d`, `0x76c`, `0x851`, `0x984`) within `< 50 ms` even while the device is idle (no traffic, no active bursts).

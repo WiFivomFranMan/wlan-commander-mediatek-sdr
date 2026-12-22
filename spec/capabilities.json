@@ -216,7 +216,7 @@
         "supports_gain_hold": false,
         "supports_lpf_override": true,
         "register_restore_verified": true,
-        "notes": "Stock WM FW overwrites RF AGC/LNA regs in <50 ms idle and PHY MMIO writes do not freeze AGC jumps (see evidence/mt7927-gain-hold-probe-2026-12-18.md); supports_gain_hold remains false until TESTMODE_CTRL (0x46) or custom WM RAM stub. RF p0/p2 0x100 (LPF BW 0..4) is sticky across iq_burst (-8.4 dB OOB noise drop on 160->20 MHz) and verified 100% reversible (restore_mismatch=0) via /sys/kernel/debug/wc_mt7925_sdr/lpf."
+        "notes": "Stock WM FW overwrites RF AGC/LNA regs in <50 ms idle and most PHY MMIO writes do not freeze AGC jumps (see evidence/mt7927-gain-hold-probe-2026-12-18.md). Clearing 0x83000124[27:24] / 0x83100124[27:24] does freeze the gain, at whatever value is current (evidence/mt7927-receive-blanking-2026-12-22.md); supports_gain_hold remains false until the value can be chosen. Receive blanking is off during captures. RF p0/p2 0x100 (LPF BW 0..4) is sticky across iq_burst (-8.4 dB OOB noise drop on 160->20 MHz) and verified 100% reversible (restore_mismatch=0) via /sys/kernel/debug/wc_mt7925_sdr/lpf."
       },
       "on_device_demod": true,
       "evidence": "evidence/mt7927-vs-be200-recall-2026-12-17.md"

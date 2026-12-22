@@ -926,7 +926,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,2473 @@
+@@ -24,6 +31,2523 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -1064,6 +1064,53 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	ops->rr(mdev, 0x01b8);
 +}
 +
++/* At its own gain changes and packet detections the receiver replaces about 1.3 us of samples with
++ * exact zeros, up to a few thousand times a second. Inside a strong signal such a hole spreads energy
++ * over the whole capture. These bits switch that off and leave the level and the AGC as they are.
++ * Band 0 is 2.4 GHz and needs both. The other bits of these words belong to the firmware.
++ */
++static const struct {
++	u32 addr;
++	u32 bits;
++} wc27_blanking[] = {
++	{ 0x83088d60U, BIT(29) },
++	{ 0x83088200U, BIT(21) },
++	{ 0x83188d60U, BIT(29) },
++};
++static u32 wc27_blanking_was[ARRAY_SIZE(wc27_blanking)];
++
++static void wc27_blanking_off(struct mt792x_dev *dev)
++{
++	u32 i, v;
++
++	for (i = 0; i < ARRAY_SIZE(wc27_blanking); i++) {
++		v = wc27_rr(dev, wc27_blanking[i].addr);
++		if (v == ~0U || !(v & wc27_blanking[i].bits))
++			continue;
++		wc27_blanking_was[i] |= v & wc27_blanking[i].bits;
++		wc27_wr(dev, wc27_blanking[i].addr, v & ~wc27_blanking[i].bits);
++	}
++}
++
++static void wc27_blanking_restore(struct mt792x_dev *dev)
++{
++	u32 i, v;
++
++	for (i = 0; i < ARRAY_SIZE(wc27_blanking); i++) {
++		if (!wc27_blanking_was[i])
++			continue;
++		v = wc27_rr(dev, wc27_blanking[i].addr);
++		if (v != ~0U) {
++			v |= wc27_blanking_was[i];
++			wc27_wr(dev, wc27_blanking[i].addr, v);
++		}
++		if (v == ~0U || wc27_rr(dev, wc27_blanking[i].addr) != v)
++			dev_warn(dev->mt76.dev, "WC MT7927 SDR: %08x not restored\n",
++				 wc27_blanking[i].addr);
++		wc27_blanking_was[i] = 0;
++	}
++}
++
 +static int wc27_capture_once(struct mt792x_dev *dev)
 +{
 +	struct mt76_dev *mdev = &dev->mt76;
@@ -1083,6 +1130,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	dev->pm.enable = false;
 +	__mt792x_mcu_drv_pmctrl(dev);
 +
++	wc27_blanking_off(dev);
 +	b0_1000 = wc27_rr(dev, 0x83081000);
 +	b1_1000 = wc27_rr(dev, 0x83181000);
 +
@@ -1290,6 +1338,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	dev->pm.enable = false;
 +	__mt792x_mcu_drv_pmctrl(dev);
 +
++	wc27_blanking_off(dev);
 +	for (tries = 0; tries < 4; tries++) {
 +		bool dirty = false;
 +		u32 prev_cr9, cr9, start;
@@ -1641,6 +1690,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	}
 +
 +	/* Arm UNI 0x30 in circular ring mode (W_RING=1) into UMAC pool 0xe0400000 */
++	wc27_blanking_off(dev);
 +	wc27_wr(dev, 0x88009028, 0x00000001);
 +	ret = wc27_send_spectrum(dev, true, 1U, 2048U, uni_bw, band_sel);
 +	wc27_wr(dev, 0x88009028, 0x00000001);
@@ -3400,7 +3450,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +2519,114 @@
+@@ -45,9 +2569,121 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  
@@ -3448,6 +3498,13 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	mutex_unlock(&wc27_lpf_lock);
 +
 +	debugfs_remove_recursive(dentry);
++
++	/* Only now: a capture that was still running would switch it off again. */
++	if (is_mt7927(&dev->mt76)) {
++		dev->pm.enable = false;
++		__mt792x_mcu_drv_pmctrl(dev);
++		wc27_blanking_restore(dev);
++	}
 +}
 +
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev)

@@ -37,6 +37,9 @@ What it needs and what it does to the host:
 
 - MT7927 needs a PCIe Gen3 slot. Some boards start the slot at Gen2; that is too slow.
 - Three recordings of 71 MB are held in memory while it runs (`--buffers`), and freed when it exits.
+- On the MT7927 the driver switches off the receiver's own blanking, which zeroes about 1.3 us of samples at
+  gain changes and packet detections, and restores it when SDR mode ends
+  ([measurements](../../evidence/mt7927-receive-blanking-2026-12-22.md)).
 - The driver records with interrupts and preemption off on one core, for 108 ms at a time. The tool
   uses the last core for that. A single-core host stalls for the length of each recording.
 - Beacons whose checksum fails are still reported when the header is intact; `n_header_only` counts them.
