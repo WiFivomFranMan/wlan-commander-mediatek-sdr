@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Unit tests for WC-Mux v1/v2 wire framing (Types 1..6) and normative v2 refusal vectors.
+ * Unit tests for WC-Mux v1/v2 wire framing (Types 1..7) and normative v2 refusal vectors.
  */
 #include "wc_mux_v2.h"
 
@@ -229,12 +229,60 @@ static void test_type6_hop_meta(void) {
     assert(wc_mux_validate_record(buf, n, 1, NULL, err, sizeof(err)) == WC_MUX_OK);
 }
 
+static void test_type7_event(void) {
+    const char *events[] = {
+        "{\"kind\":\"ble\",\"ts_us\":123456,\"ch\":37,\"mhz\":2402,\"pdu\":0,\"addr\":\"02:11:22:33:44:55\",\"random\":true,\"rssi_dbm\":-62,\"name\":\"Tag\",\"mfg_id\":76}",
+        "{\"kind\":\"zigbee\",\"ts_us\":987654,\"ch\":15,\"mhz\":2425,\"type\":1,\"seq\":42,\"dst_pan\":4660,\"src_addr\":\"aabb\",\"dst_addr\":\"0001020304050607\",\"len\":25,\"rssi_dbm\":-71}",
+        "{\"kind\":\"csi\",\"ts_us\":555000,\"mhz\":5250,\"chains\":2,\"snr_db\":24.50,\"k_db\":12.25,\"rms_ns\":35.50,\"los\":true,\"aoa_deg\":-15.50,\"aoa_conf\":0.9250}"
+    };
+    uint8_t buf[512];
+    char err[128];
+    wc_mux_record_info_t info;
+
+    for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+        size_t jlen = strlen(events[i]);
+        size_t n = wc_mux_build_event(buf, sizeof(buf), events[i], jlen);
+        assert(n == WC_MUX_HDR_LEN + jlen);
+        assert(buf[0] == 'W' && buf[1] == 'C' && buf[2] == WC_MUX_TYPE_EVENT);
+        assert(wc_mux_get_u32_le(buf + 3) == (uint32_t)jlen);
+        assert(memcmp(buf + WC_MUX_HDR_LEN, events[i], jlen) == 0);
+        assert(wc_mux_validate_record(buf, n, 1, &info, err, sizeof(err)) == WC_MUX_OK);
+        assert(info.type == WC_MUX_TYPE_EVENT && info.payload_len == (uint32_t)jlen && info.total_len == n);
+    }
+
+    /* Refusal: trailing newline in builder and validator */
+    const char *with_nl = "{\"kind\":\"ble\"}\n";
+    assert(wc_mux_build_event(buf, sizeof(buf), with_nl, strlen(with_nl)) == 0u);
+    wc_mux_write_hdr(buf, WC_MUX_TYPE_EVENT, (uint32_t)strlen(with_nl));
+    memcpy(buf + WC_MUX_HDR_LEN, with_nl, strlen(with_nl));
+    assert(wc_mux_validate_record(buf, WC_MUX_HDR_LEN + strlen(with_nl), 1, NULL, err, sizeof(err))
+           == WC_MUX_ERR_BAD_EVENT);
+
+    /* Refusal: embedded newline */
+    const char *embedded_nl = "{\"kind\":\"ble\"\n}";
+    assert(wc_mux_build_event(buf, sizeof(buf), embedded_nl, strlen(embedded_nl)) == 0u);
+    wc_mux_write_hdr(buf, WC_MUX_TYPE_EVENT, (uint32_t)strlen(embedded_nl));
+    memcpy(buf + WC_MUX_HDR_LEN, embedded_nl, strlen(embedded_nl));
+    assert(wc_mux_validate_record(buf, WC_MUX_HDR_LEN + strlen(embedded_nl), 1, NULL, err, sizeof(err))
+           == WC_MUX_ERR_BAD_EVENT);
+
+    /* Refusal: empty or non-JSON-object payload */
+    wc_mux_write_hdr(buf, WC_MUX_TYPE_EVENT, 0u);
+    assert(wc_mux_validate_record(buf, WC_MUX_HDR_LEN, 1, NULL, err, sizeof(err)) == WC_MUX_ERR_BAD_EVENT);
+
+    const char *not_obj = "[1,2,3]";
+    wc_mux_write_hdr(buf, WC_MUX_TYPE_EVENT, (uint32_t)strlen(not_obj));
+    memcpy(buf + WC_MUX_HDR_LEN, not_obj, strlen(not_obj));
+    assert(wc_mux_validate_record(buf, WC_MUX_HDR_LEN + strlen(not_obj), 1, NULL, err, sizeof(err))
+           == WC_MUX_ERR_BAD_EVENT);
+}
+
 static void test_framing_refusals(void) {
     char err[128];
     uint8_t buf[32];
 
-    /* Unknown types 0, 7, 255 MUST be refused explicitly */
-    const uint8_t bad_types[] = { 0u, 7u, 99u, 255u };
+    /* Unknown types 0, 8, 99, 255 MUST be refused explicitly */
+    const uint8_t bad_types[] = { 0u, 8u, 99u, 255u };
     for (size_t i = 0; i < sizeof(bad_types); ++i) {
         wc_mux_write_hdr(buf, bad_types[i], 0u);
         assert(wc_mux_validate_record(buf, WC_MUX_HDR_LEN, 1, NULL, err, sizeof(err))
@@ -266,7 +314,8 @@ int main(void) {
     test_type4_iq();
     test_type5_hello();
     test_type6_hop_meta();
+    test_type7_event();
     test_framing_refusals();
-    puts("WC-mux v2 wire framing + refusal tests PASSED (Types 1..6 + all refusal vectors)");
+    puts("WC-mux v2 wire framing + refusal tests PASSED (Types 1..7 + all refusal vectors)");
     return 0;
 }

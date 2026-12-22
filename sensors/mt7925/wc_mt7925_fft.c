@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ctype.h>
 #include <inttypes.h>
@@ -60,6 +61,7 @@ enum win_kind {
 };
 
 static volatile sig_atomic_t g_stop = 0;
+static volatile sig_atomic_t g_lpf_need_restore = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
 static float wr[NFFT / 2], wi[NFFT / 2], fft_win[NFFT];
@@ -365,6 +367,7 @@ struct iq_slot {
 struct iq_pipe {
     struct iq_slot slots[2];
     pthread_mutex_t mu;
+    pthread_mutex_t stdout_mu;
     pthread_cond_t cv_full;
     pthread_cond_t cv_free;
     int prod_idx;
@@ -376,6 +379,7 @@ struct iq_pipe {
     uint16_t eff_rate;
     int mux;
     int mux_v2;
+    int emit_iq;
     int iq_demod;
     int ble_demod;
     int zigbee_demod;
@@ -385,6 +389,8 @@ struct iq_pipe {
     int mimo;
     int xspec;
     int n_hops;
+    int32_t lpf_idx;
+    uint32_t restore_mismatch;
     struct hop_spec_cache specs[MAX_HOPS];
     uint8_t iq_fmt;
     float squelch_lin;
@@ -599,6 +605,22 @@ static void compute_fft_dwell(const uint32_t *burst, size_t n_samp, int want_mim
     if (out_xspec_fallback) *out_xspec_fallback = fallback;
 }
 
+static void emit_pipe_mux_event(struct iq_pipe *p, const char *json, size_t json_len, int *write_err) {
+    if (!p || !p->mux || !json || json_len < 2u || json_len > WC_MUX_MAX_PAYLOAD) return;
+    if (write_err && *write_err) return;
+    uint8_t hdr[WC_MUX_HDR_LEN];
+    wc_mux_write_hdr(hdr, WC_MUX_TYPE_EVENT, (uint32_t)json_len);
+    pthread_mutex_lock(&p->stdout_mu);
+    if (write_all(STDOUT_FILENO, hdr, sizeof(hdr)) < 0 ||
+        write_all(STDOUT_FILENO, json, json_len) < 0) {
+        if (write_err) *write_err = 1;
+        g_stop = 1;
+    } else {
+        p->bytes_sent += sizeof(hdr) + json_len;
+    }
+    pthread_mutex_unlock(&p->stdout_mu);
+}
+
 struct demod_emit_ctx {
     struct iq_pipe *pipe;
     int *write_err;
@@ -617,16 +639,19 @@ static void on_demod_frame(const wc_ofdm_frame_t *frame, void *user) {
     memcpy(dc->pkt_buf + 3, &plen, 4);
     memcpy(dc->pkt_buf + 7, &frame->ts_us, 8);
     memcpy(dc->pkt_buf + 15, &frame->channel_mhz, 2);
+    pthread_mutex_lock(&dc->pipe->stdout_mu);
     if (write_all(STDOUT_FILENO, dc->pkt_buf, 7u + plen) < 0) {
         *(dc->write_err) = 1;
         g_stop = 1;
     } else {
         dc->pipe->bytes_sent += 7u + plen;
     }
+    pthread_mutex_unlock(&dc->pipe->stdout_mu);
 }
 
 struct ble_emit_ctx {
     struct iq_pipe *pipe;
+    int *write_err;
 };
 
 static int json_escape_str(const char *src, char *dst, size_t cap) {
@@ -776,16 +801,23 @@ static void on_ble_pkt(const wc_ble_pkt_t *pkt, void *user) {
         fprintf(stderr, " mfg=0x%04x", (unsigned)pkt->company_id);
     }
     fputc('\n', stderr);
-    if (bc->pipe->events_fp) {
+    if (bc->pipe->events_fp || bc->pipe->mux) {
         char line[512];
-        if (format_ble_event_json(pkt, line, sizeof(line)) > 0) {
-            fprintf(bc->pipe->events_fp, "%s\n", line);
+        int jlen = format_ble_event_json(pkt, line, sizeof(line));
+        if (jlen > 0) {
+            if (bc->pipe->events_fp) {
+                fprintf(bc->pipe->events_fp, "%s\n", line);
+            }
+            if (bc->pipe->mux) {
+                emit_pipe_mux_event(bc->pipe, line, (size_t)jlen, bc->write_err);
+            }
         }
     }
 }
 
 struct zigbee_emit_ctx {
     struct iq_pipe *pipe;
+    int *write_err;
 };
 
 static void on_zigbee_pkt(const wc_zigbee_pkt_t *pkt, void *user) {
@@ -807,10 +839,16 @@ static void on_zigbee_pkt(const wc_zigbee_pkt_t *pkt, void *user) {
                 pkt->src_addr[4], pkt->src_addr[5], pkt->src_addr[6], pkt->src_addr[7]);
     }
     fputc('\n', stderr);
-    if (zc->pipe->events_fp) {
+    if (zc->pipe->events_fp || zc->pipe->mux) {
         char line[384];
-        if (format_zigbee_event_json(pkt, line, sizeof(line)) > 0) {
-            fprintf(zc->pipe->events_fp, "%s\n", line);
+        int jlen = format_zigbee_event_json(pkt, line, sizeof(line));
+        if (jlen > 0) {
+            if (zc->pipe->events_fp) {
+                fprintf(zc->pipe->events_fp, "%s\n", line);
+            }
+            if (zc->pipe->mux) {
+                emit_pipe_mux_event(zc->pipe, line, (size_t)jlen, zc->write_err);
+            }
         }
     }
 }
@@ -820,6 +858,7 @@ static void on_zigbee_pkt(const wc_zigbee_pkt_t *pkt, void *user) {
 
 struct csi_dwell_ctx {
     struct iq_pipe *pipe;
+    int *write_err;
     size_t total_pkts;
     size_t los_cnt;
     size_t nlos_cnt;
@@ -898,10 +937,16 @@ static void on_csi_report(const wc_csi_report_t *rep, void *user) {
         }
         fputc('\n', stderr);
     }
-    if (cc->pipe->events_fp) {
+    if (cc->pipe->events_fp || cc->pipe->mux) {
         char line[384];
-        if (format_csi_event_json(rep, line, sizeof(line)) > 0) {
-            fprintf(cc->pipe->events_fp, "%s\n", line);
+        int jlen = format_csi_event_json(rep, line, sizeof(line));
+        if (jlen > 0) {
+            if (cc->pipe->events_fp) {
+                fprintf(cc->pipe->events_fp, "%s\n", line);
+            }
+            if (cc->pipe->mux) {
+                emit_pipe_mux_event(cc->pipe, line, (size_t)jlen, cc->write_err);
+            }
         }
     }
 }
@@ -924,6 +969,99 @@ static void print_csi_dwell_summary(uint16_t cur_mhz, uint16_t rate_msps, struct
         fprintf(stderr, " | AoA(%zu) med=%+.1f std=%.1f deg", cc->aoa_cnt, a_med, a_std);
     }
     fputc('\n', stderr);
+}
+
+#define WC_SDR_LPF_PATH "/sys/kernel/debug/wc_mt7925_sdr/lpf"
+
+static int parse_lpf_arg(const char *s, int *out_idx) {
+    if (!s || !out_idx) return -1;
+    if (!strcmp(s, "auto")) { *out_idx = -1; return 0; }
+    if (!strcmp(s, "0") || !strcmp(s, "20")) { *out_idx = 0; return 0; }
+    if (!strcmp(s, "1") || !strcmp(s, "40")) { *out_idx = 1; return 0; }
+    if (!strcmp(s, "2") || !strcmp(s, "80")) { *out_idx = 2; return 0; }
+    if (!strcmp(s, "3") || !strcmp(s, "160")) { *out_idx = 3; return 0; }
+    if (!strcmp(s, "4") || !strcmp(s, "320")) { *out_idx = 4; return 0; }
+    return -1;
+}
+
+static int parse_lpf_status_line(const char *line, int32_t *lpf_idx_out, uint32_t *restore_mismatch_out) {
+    int32_t idx = -1;
+    uint32_t mismatch = 0u;
+    const char *p_idx = line ? strstr(line, "lpf_idx=") : NULL;
+    const char *p_mis = line ? strstr(line, "restore_mismatch=") : NULL;
+    if (!p_idx && !p_mis) return -1;
+    if (p_idx) {
+        char *end = NULL;
+        long v = strtol(p_idx + 8, &end, 10);
+        if (end != p_idx + 8 && v >= -1L && v <= 4L) idx = (int32_t)v;
+    }
+    if (p_mis) {
+        char *end = NULL;
+        unsigned long v = strtoul(p_mis + 17, &end, 10);
+        if (end != p_mis + 17) mismatch = (uint32_t)v;
+    }
+    if (lpf_idx_out) *lpf_idx_out = idx;
+    if (restore_mismatch_out) *restore_mismatch_out = mismatch;
+    return 0;
+}
+
+static int set_lpf_debugfs(int lpf_idx) {
+    int fd = open(WC_SDR_LPF_PATH, O_WRONLY);
+    if (fd < 0) return -1;
+    char buf[16];
+    int len = (lpf_idx < 0)
+        ? snprintf(buf, sizeof(buf), "auto\n")
+        : snprintf(buf, sizeof(buf), "%d\n", lpf_idx);
+    ssize_t w = (len > 0) ? write(fd, buf, (size_t)len) : -1;
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return (w == (ssize_t)len) ? 0 : -1;
+}
+
+static int read_lpf_debugfs(int32_t *lpf_idx_out, uint32_t *restore_mismatch_out) {
+    if (lpf_idx_out) *lpf_idx_out = -1;
+    if (restore_mismatch_out) *restore_mismatch_out = 0u;
+    int fd = open(WC_SDR_LPF_PATH, O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[160];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    return parse_lpf_status_line(buf, lpf_idx_out, restore_mismatch_out);
+}
+
+static void restore_lpf_atexit(void) {
+    if (g_lpf_need_restore) {
+        (void)set_lpf_debugfs(-1);
+        g_lpf_need_restore = 0;
+    }
+}
+
+static int configure_lpf_for_run(int lpf_req, int lpf_explicit,
+                                 int32_t *cur_lpf_idx, uint32_t *cur_restore_mismatch,
+                                 int *lpf_applied) {
+    *cur_lpf_idx = -1;
+    *cur_restore_mismatch = 0u;
+    *lpf_applied = 0;
+    if (lpf_req >= 0) {
+        if (set_lpf_debugfs(lpf_req) != 0) {
+            perror("write /sys/kernel/debug/wc_mt7925_sdr/lpf");
+            return -1;
+        }
+        *lpf_applied = 1;
+        g_lpf_need_restore = 1;
+    } else if (lpf_explicit) {
+        if (set_lpf_debugfs(-1) != 0 && errno != ENOENT) {
+            perror("restore /sys/kernel/debug/wc_mt7925_sdr/lpf auto");
+            return -1;
+        }
+    }
+    if (read_lpf_debugfs(cur_lpf_idx, cur_restore_mismatch) != 0 && lpf_req >= 0) {
+        *cur_lpf_idx = (int32_t)lpf_req;
+    }
+    return 0;
 }
 
 static int emit_mt7925_mux_v2_hello(int fd, uint16_t usable_span_mhz, int is_320_capable,
@@ -960,6 +1098,7 @@ static int emit_mt7925_mux_v2_hello(int fd, uint16_t usable_span_mhz, int is_320
 static int emit_mt7925_mux_v2_hop_meta(int fd, uint64_t hop_seq, uint64_t hop_ts_us,
                                        uint64_t sample_ts_us, uint16_t center_mhz,
                                        uint16_t rate_msps, uint16_t nfft,
+                                       int32_t lpf_idx, uint32_t restore_mismatch,
                                        uint64_t *bytes_sent) {
     wc_mux_hop_meta_t m;
     memset(&m, 0, sizeof(m));
@@ -973,6 +1112,8 @@ static int emit_mt7925_mux_v2_hop_meta(int fd, uint64_t hop_seq, uint64_t hop_ts
     m.nfft = nfft;
     m.agc_enabled = 1;
     m.gain_held = 0;
+    m.lpf_idx = lpf_idx;
+    m.restore_mismatch = restore_mismatch;
     m.level_unit = "dbfs";
     m.calibration_id = NULL;
 
@@ -1157,12 +1298,15 @@ static void *iq_scan_worker(void *arg) {
         }
 
         if (p->mux && p->mux_v2) {
+            pthread_mutex_lock(&p->stdout_mu);
             if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, sl->hop_seq, sl->hop_ts_us,
                                             cap_ts_us, cur_mhz, slot_rate, NFFT,
+                                            p->lpf_idx, p->restore_mismatch,
                                             &p->bytes_sent) < 0) {
                 write_err = 1;
                 g_stop = 1;
             }
+            pthread_mutex_unlock(&p->stdout_mu);
         }
 
         if (p->mux && !write_err) {
@@ -1179,12 +1323,14 @@ static void *iq_scan_worker(void *arg) {
                 memcpy(fft_pkt + 21 + j * 2, &pk, 2);
                 memcpy(fft_pkt + 21 + NFFT * 2 + j * 2, &av, 2);
             }
+            pthread_mutex_lock(&p->stdout_mu);
             if (write_all(STDOUT_FILENO, fft_pkt, 7 + plen) < 0) {
                 write_err = 1;
                 g_stop = 1;
             } else {
                 p->bytes_sent += 7 + plen;
             }
+            pthread_mutex_unlock(&p->stdout_mu);
         }
 
         /* 3. Constant-time (64 * rate_scale) energy squelch with p10 noise floor */
@@ -1250,6 +1396,7 @@ static void *iq_scan_worker(void *arg) {
             if (csi_dwell) {
                 memset(csi_dwell, 0, sizeof(*csi_dwell));
                 csi_dwell->pipe = p;
+                csi_dwell->write_err = &write_err;
             }
 
             size_t b = 0;
@@ -1294,6 +1441,10 @@ static void *iq_scan_worker(void *arg) {
                     p->bursts_sent++;
                     continue;
                 }
+                if (!p->emit_iq) {
+                    p->bursts_sent++;
+                    continue;
+                }
                 size_t burst_off = s0;
                 int first_chunk = 1;
                 while (burst_off < s1 && !write_err) {
@@ -1301,12 +1452,15 @@ static void *iq_scan_worker(void *arg) {
                     uint32_t scnt = (uint32_t)(rem > MAX_IQ_CHUNK_SAMPLES ? MAX_IQ_CHUNK_SAMPLES : rem);
                     if (scnt > p->max_chunk_samples) p->max_chunk_samples = scnt;
                     if (p->mux && p->mux_v2) {
+                        pthread_mutex_lock(&p->stdout_mu);
                         if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, sl->hop_seq, sl->hop_ts_us,
                                                         cap_ts_us, cur_mhz, slot_rate, NFFT,
+                                                        p->lpf_idx, p->restore_mismatch,
                                                         &p->bytes_sent) < 0) {
                             write_err = 1;
                             g_stop = 1;
                         }
+                        pthread_mutex_unlock(&p->stdout_mu);
                     }
 
                     if (p->mux && !write_err) {
@@ -1347,13 +1501,16 @@ static void *iq_scan_worker(void *arg) {
                         iq_hdr[24] = flags;
                         memcpy(iq_hdr + 25, &cal_t, 2);
                         memcpy(iq_hdr + 27, &scnt, 4);
+                        pthread_mutex_lock(&p->stdout_mu);
                         if (write_all(STDOUT_FILENO, iq_hdr, sizeof(iq_hdr)) < 0 ||
                             write_all(STDOUT_FILENO, payload_ptr, sample_bytes) < 0) {
                             write_err = 1;
                             g_stop = 1;
-                            break;
+                        } else {
+                            p->bytes_sent += sizeof(iq_hdr) + sample_bytes;
                         }
-                        p->bytes_sent += sizeof(iq_hdr) + sample_bytes;
+                        pthread_mutex_unlock(&p->stdout_mu);
+                        if (write_err) break;
                     }
                     first_chunk = 0;
                     burst_off += scnt;
@@ -1374,6 +1531,7 @@ static void *iq_scan_worker(void *arg) {
             if (ble) {
                 struct ble_emit_ctx bctx;
                 bctx.pipe = p;
+                bctx.write_err = &write_err;
                 if (!slot_mimo) {
                     wc_ble_process_dense14(ble, burst, n_samp, mean_i0, mean_q0, 0,
                                            cap_ts_us, cur_mhz, hop_cal, on_ble_pkt, &bctx);
@@ -1401,6 +1559,7 @@ static void *iq_scan_worker(void *arg) {
             if (zb) {
                 struct zigbee_emit_ctx zctx;
                 zctx.pipe = p;
+                zctx.write_err = &write_err;
                 if (!slot_mimo) {
                     wc_zigbee_process_dense14(zb, burst, n_samp, mean_i0, mean_q0, 0,
                                               cap_ts_us, cur_mhz, hop_cal, on_zigbee_pkt, &zctx);
@@ -1427,7 +1586,9 @@ static void *iq_scan_worker(void *arg) {
                 last_stats = nm;
                 uint8_t sp[7 + 20] = {0};
                 uint32_t slen = 20;
-                uint32_t bps = (uint32_t)(p->bytes_sent / ((nm - p->s0) > 0.001 ? (nm - p->s0) : 0.001));
+                uint32_t bps;
+                pthread_mutex_lock(&p->stdout_mu);
+                bps = (uint32_t)(p->bytes_sent / ((nm - p->s0) > 0.001 ? (nm - p->s0) : 0.001));
                 sp[0] = 0x57; sp[1] = 0x43; sp[2] = 3;
                 memcpy(sp + 3, &slen, 4);
                 memcpy(sp + 7 + 16, &bps, 4);
@@ -1435,6 +1596,7 @@ static void *iq_scan_worker(void *arg) {
                     write_err = 1;
                     g_stop = 1;
                 }
+                pthread_mutex_unlock(&p->stdout_mu);
             }
         }
 
@@ -1632,10 +1794,10 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
 }
 
 static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, int dwell_ms, double dur,
-                       uint16_t iq_rate_msps, int span_explicit, int mux, int mux_v2, int iq_demod,
+                       uint16_t iq_rate_msps, int span_explicit, int mux, int mux_v2, int emit_iq, int iq_demod,
                        int ble_demod, int zigbee_demod, int csi_mode, int overlap_dc, int raw_db, int mimo, int xspec,
                        uint8_t iq_fmt, enum win_kind wk, float cal_offset, float squelch_db,
-                       const char *iface, const char *session_token, FILE *events_fp) {
+                       int lpf_req, int lpf_explicit, const char *iface, const char *session_token, FILE *events_fp) {
     int fd = open("/sys/kernel/debug/wc_mt7925_sdr/iq_burst", O_RDONLY);
     if (fd < 0) { perror("open /sys/kernel/debug/wc_mt7925_sdr/iq_burst"); return 1; }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -1685,6 +1847,16 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
 
     fft_init_win(wk);
 
+    int32_t cur_lpf_idx = -1;
+    uint32_t cur_restore_mismatch = 0u;
+    int lpf_applied = 0;
+    if (configure_lpf_for_run(lpf_req, lpf_explicit, &cur_lpf_idx, &cur_restore_mismatch, &lpf_applied) != 0) {
+        set_burst_param("wc_burst_mimo", 0u);
+        if (freq_fd >= 0) close(freq_fd);
+        close(fd);
+        return 1;
+    }
+
     struct iq_pipe pipe;
     memset(&pipe, 0, sizeof(pipe));
     pipe.slots[0].burst = (uint32_t *)malloc(max_alloc_bytes);
@@ -1693,6 +1865,7 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
         perror("malloc ping-pong burst buffers");
         free(pipe.slots[0].burst);
         free(pipe.slots[1].burst);
+        if (lpf_applied) { set_lpf_debugfs(-1); g_lpf_need_restore = 0; }
         set_burst_param("wc_burst_mimo", 0u);
         close(fd);
         if (freq_fd >= 0) close(freq_fd);
@@ -1704,11 +1877,13 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     configure_reader_rt();
 
     pthread_mutex_init(&pipe.mu, NULL);
+    pthread_mutex_init(&pipe.stdout_mu, NULL);
     pthread_cond_init(&pipe.cv_full, NULL);
     pthread_cond_init(&pipe.cv_free, NULL);
     pipe.eff_rate = primary_rate;
     pipe.mux = mux;
     pipe.mux_v2 = mux_v2;
+    pipe.emit_iq = emit_iq;
     pipe.iq_demod = iq_demod;
     pipe.ble_demod = ble_demod;
     pipe.zigbee_demod = zigbee_demod;
@@ -1718,6 +1893,8 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
     pipe.mimo = want_mimo;
     pipe.xspec = xspec;
     pipe.n_hops = n_hops;
+    pipe.lpf_idx = cur_lpf_idx;
+    pipe.restore_mismatch = cur_restore_mismatch;
     for (int i = 0; i < n_hops; i++) {
         pipe.specs[i].center_mhz = plans[i].mhz;
         pipe.specs[i].rate_msps = plans[i].rate_msps;
@@ -1732,9 +1909,11 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
                                      session_token, &pipe.bytes_sent) < 0) {
             pthread_cond_destroy(&pipe.cv_free);
             pthread_cond_destroy(&pipe.cv_full);
+            pthread_mutex_destroy(&pipe.stdout_mu);
             pthread_mutex_destroy(&pipe.mu);
             free(pipe.slots[0].burst);
             free(pipe.slots[1].burst);
+            if (lpf_applied) { set_lpf_debugfs(-1); g_lpf_need_restore = 0; }
             set_burst_param("wc_burst_mimo", 0u);
             if (freq_fd >= 0) close(freq_fd);
             close(fd);
@@ -1752,9 +1931,11 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
         perror("pthread_create iq_scan_worker");
         pthread_cond_destroy(&pipe.cv_free);
         pthread_cond_destroy(&pipe.cv_full);
+        pthread_mutex_destroy(&pipe.stdout_mu);
         pthread_mutex_destroy(&pipe.mu);
         free(pipe.slots[0].burst);
         free(pipe.slots[1].burst);
+        if (lpf_applied) { set_lpf_debugfs(-1); g_lpf_need_restore = 0; }
         set_burst_param("wc_burst_mimo", 0u);
         if (freq_fd >= 0) close(freq_fd);
         close(fd);
@@ -1897,9 +2078,15 @@ static int run_iq_scan(const uint16_t *in_hops, int in_n_hops, int is_preset, in
         fputc('\n', stderr);
     }
 
+    if (lpf_applied) {
+        if (set_lpf_debugfs(-1) != 0)
+            fprintf(stderr, "warn: failed to restore /sys/kernel/debug/wc_mt7925_sdr/lpf to auto\n");
+        g_lpf_need_restore = 0;
+    }
     set_burst_param("wc_burst_mimo", 0u);
     pthread_cond_destroy(&pipe.cv_free);
     pthread_cond_destroy(&pipe.cv_full);
+    pthread_mutex_destroy(&pipe.stdout_mu);
     pthread_mutex_destroy(&pipe.mu);
     free(pipe.slots[0].burst);
     free(pipe.slots[1].burst);
@@ -2176,6 +2363,14 @@ static int selftest(void) {
         crep.has_aoa = 0u;
         if (format_csi_event_json(&crep, jbuf, sizeof(jbuf)) <= 0) return 48;
         if (strstr(jbuf, "\"aoa_deg\":null,\"aoa_conf\":null}") == NULL) return 49;
+
+        uint8_t ev_pkt[512];
+        char ev_err[128];
+        wc_mux_record_info_t ev_info;
+        size_t ev_len = wc_mux_build_event(ev_pkt, sizeof(ev_pkt), jbuf, strlen(jbuf));
+        if (ev_len != WC_MUX_HDR_LEN + strlen(jbuf)) return 50;
+        if (wc_mux_validate_record(ev_pkt, ev_len, 1, &ev_info, ev_err, sizeof(ev_err)) != WC_MUX_OK) return 51;
+        if (ev_info.type != WC_MUX_TYPE_EVENT || ev_info.payload_len != (uint32_t)strlen(jbuf)) return 52;
     }
 
     /* Verify --overlap-dc stitching: fill 7-bin DC notch from overlapping hop within middle +-80% */
@@ -2228,7 +2423,51 @@ static int selftest(void) {
     if (!isfinite(default_cal_db(2442)) || !isfinite(default_cal_db(5250)) ||
         !isfinite(default_cal_db_rate(6425, 320))) return 34;
 
-    puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, windows hann/bh/flattop, invalid samples, DC notch, overlap-DC, BLE/Zigbee 2G plans, NDJSON events, xspec, Sc8 BFP, squelch, sweeps)");
+    /* Verify --lpf argument parser, debugfs status parser, and TYPE_HOP_META lpf_idx/restore_mismatch */
+    {
+        int idx = 99;
+        if (parse_lpf_arg("auto", &idx) != 0 || idx != -1) return 35;
+        if (parse_lpf_arg("20", &idx) != 0 || idx != 0) return 36;
+        if (parse_lpf_arg("0", &idx) != 0 || idx != 0) return 37;
+        if (parse_lpf_arg("40", &idx) != 0 || idx != 1) return 38;
+        if (parse_lpf_arg("80", &idx) != 0 || idx != 2) return 39;
+        if (parse_lpf_arg("160", &idx) != 0 || idx != 3) return 40;
+        if (parse_lpf_arg("320", &idx) != 0 || idx != 4) return 41;
+        if (parse_lpf_arg("4", &idx) != 0 || idx != 4) return 42;
+        if (parse_lpf_arg("bogus", &idx) == 0 || parse_lpf_arg("5", &idx) == 0) return 43;
+
+        int32_t s_idx = 0;
+        uint32_t s_mis = 99u;
+        if (parse_lpf_status_line("mode=manual lpf_idx=0 p0_100=0x0 p2_100=0x0 restore_mismatch=0\n",
+                                  &s_idx, &s_mis) != 0 || s_idx != 0 || s_mis != 0u) return 44;
+        if (parse_lpf_status_line("mode=auto lpf_idx=-1 p0_100=0x0 p2_100=0x3 restore_mismatch=1\n",
+                                  &s_idx, &s_mis) != 0 || s_idx != -1 || s_mis != 1u) return 45;
+
+        wc_mux_hop_meta_t hm;
+        uint8_t hm_buf[512];
+        memset(&hm, 0, sizeof(hm));
+        hm.hop_seq = 1u;
+        hm.center_mhz = 5180u;
+        hm.sample_rate_msps = 20u;
+        hm.usable_span_mhz = 20u;
+        hm.nfft = NFFT;
+        hm.agc_enabled = 1u;
+        hm.gain_held = 0u;
+        hm.lpf_idx = -1;
+        hm.restore_mismatch = 0u;
+        hm.level_unit = "dbfs";
+        size_t hm_len = wc_mux_build_hop_meta(hm_buf, sizeof(hm_buf), &hm);
+        if (hm_len == 0u || !strstr((const char *)(hm_buf + 7), "\"lpf_idx\":-1") ||
+            !strstr((const char *)(hm_buf + 7), "\"agc_enabled\":true") ||
+            !strstr((const char *)(hm_buf + 7), "\"held\":false")) return 46;
+        hm.lpf_idx = 0;
+        hm.restore_mismatch = 0u;
+        hm_len = wc_mux_build_hop_meta(hm_buf, sizeof(hm_buf), &hm);
+        if (hm_len == 0u || !strstr((const char *)(hm_buf + 7), "\"lpf_idx\":0") ||
+            !strstr((const char *)(hm_buf + 7), "\"restore_mismatch\":0")) return 47;
+    }
+
+    puts("MT7925/MT7927 DSP selftest passed (zero input, tone 1024/2048, windows hann/bh/flattop, invalid samples, DC notch, overlap-DC, BLE/Zigbee 2G plans, NDJSON events, xspec, Sc8 BFP, squelch, sweeps, lpf)");
     return 0;
 }
 
@@ -2460,6 +2699,7 @@ int main(int argc, char **argv) {
     int mux_v2 = 0;
     int raw_db = 0;
     int iq_scan = 0;
+    int explicit_iq_scan = 0;
     int iq_demod = 0;
     int ble_demod = 0;
     int zigbee_demod = 0;
@@ -2478,6 +2718,8 @@ int main(int argc, char **argv) {
     int frames_per_hop = 0; /* 0 = auto (1 single-channel, 8 multi-hop sweep) */
     double target_fps = 0.0;
     float cal_offset = NAN;
+    int lpf_req = -1;
+    int lpf_explicit = 0;
     const char *iface = NULL;
     const char *session_token = NULL;
     const char *events_json_path = NULL;
@@ -2487,7 +2729,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--mux-stdout")) mux = 1;
         else if (!strcmp(argv[i], "--mux-v2")) mux_v2 = 1;
-        else if (!strcmp(argv[i], "--iq-scan")) iq_scan = 1;
+        else if (!strcmp(argv[i], "--iq-scan")) { iq_scan = 1; explicit_iq_scan = 1; }
         else if (!strcmp(argv[i], "--iq-demod")) { iq_scan = 1; iq_demod = 1; }
         else if (!strcmp(argv[i], "--ble-demod")) { iq_scan = 1; ble_demod = 1; }
         else if (!strcmp(argv[i], "--zigbee-demod")) { iq_scan = 1; zigbee_demod = 1; }
@@ -2555,6 +2797,15 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--fps") && i + 1 < argc) target_fps = atof(argv[++i]);
         else if ((!strcmp(argv[i], "--duration") || !strcmp(argv[i], "--dur")) && i + 1 < argc) dur = atof(argv[++i]);
         else if (!strcmp(argv[i], "--cal-db") && i + 1 < argc) cal_offset = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "--lpf")) {
+            if (i + 1 >= argc || parse_lpf_arg(argv[i + 1], &lpf_req) != 0) {
+                fprintf(stderr, "invalid --lpf '%s' (expected auto|20|40|80|160|320 or 0..4)\n",
+                        (i + 1 < argc) ? argv[i + 1] : "");
+                return 2;
+            }
+            lpf_explicit = 1;
+            i++;
+        }
         else if (argv[i][0] != 0x2d) dur = atof(argv[i]);
     }
 
@@ -2566,6 +2817,7 @@ int main(int argc, char **argv) {
         frames_per_hop = (n_hops > 1) ? 8 : 1;
     }
 
+    atexit(restore_lpf_atexit);
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, on_sig);
@@ -2584,10 +2836,11 @@ int main(int argc, char **argv) {
                            (span_mhz == 20) ? 20u :
                            (span_mhz == 80) ? 80u :
                            (span_mhz >= 160) ? 160u : 40u;
+        int emit_iq = explicit_iq_scan || (mimo && !xspec && !csi_mode && !iq_demod && !ble_demod && !zigbee_demod);
         int rc = run_iq_scan(hops, n_hops, is_preset_sweep, dwell_ms, dur, iq_rate, span_explicit,
-                             mux, mux_v2, iq_demod, ble_demod, zigbee_demod, csi_mode, overlap_dc,
-                             raw_db, mimo, xspec, iq_fmt, wk, cal_offset, squelch_db, iface,
-                             session_token, events_fp);
+                             mux, mux_v2, emit_iq, iq_demod, ble_demod, zigbee_demod, csi_mode, overlap_dc,
+                             raw_db, mimo, xspec, iq_fmt, wk, cal_offset, squelch_db,
+                             lpf_req, lpf_explicit, iface, session_token, events_fp);
         if (events_fp) fclose(events_fp);
         return rc;
     }
@@ -2629,6 +2882,15 @@ int main(int argc, char **argv) {
             if (tune_iw(iface, hops[0], span_mhz) != 0)
                 fprintf(stderr, "warn: iw tune %s %u MHz failed\n", iface, hops[0]);
         }
+    }
+    int32_t cur_lpf_idx = -1;
+    uint32_t cur_restore_mismatch = 0u;
+    int lpf_applied = 0;
+    if (configure_lpf_for_run(lpf_req, lpf_explicit, &cur_lpf_idx, &cur_restore_mismatch, &lpf_applied) != 0) {
+        if (snap_bw_set) set_burst_param("wc_snap_bw", 0);
+        if (freq_fd >= 0) close(freq_fd);
+        close(fd);
+        return 1;
     }
     fft_init_win(wk);
 
@@ -2738,7 +3000,8 @@ int main(int argc, char **argv) {
             uint16_t nfft = (uint16_t)cur_nfft;
             if (mux_v2) {
                 if (emit_mt7925_mux_v2_hop_meta(STDOUT_FILENO, ++hop_seq, hop_ts_us, ts,
-                                                cur_mhz, rate_msps, nfft, &bytes_sent) < 0) {
+                                                cur_mhz, rate_msps, nfft,
+                                                cur_lpf_idx, cur_restore_mismatch, &bytes_sent) < 0) {
                     break;
                 }
             }
@@ -2796,6 +3059,11 @@ int main(int argc, char **argv) {
                 "MT7925 %uMHz@%uMHz (N=%d): %d frames in %.2fs = %.1f FFTs/sec (%.2f ms/FFT) | bad14=%d | peak=%.1f %s | host CPU=%.2f%%\n",
                 report_rate_msps, hops[0], frames_per_hop, frames, dt, frames / (dt > 0 ? dt : 1),
                 dt * 1000.0 / (frames ? frames : 1), bad14, peak_db, raw_db ? "dB" : "dBm", cpu_pct);
+    }
+    if (lpf_applied) {
+        if (set_lpf_debugfs(-1) != 0)
+            fprintf(stderr, "warn: failed to restore /sys/kernel/debug/wc_mt7925_sdr/lpf to auto\n");
+        g_lpf_need_restore = 0;
     }
     if (snap_bw_set) set_burst_param("wc_snap_bw", 0);
     if (freq_fd >= 0) close(freq_fd);

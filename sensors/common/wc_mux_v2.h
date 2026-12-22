@@ -22,6 +22,7 @@
 #define WC_MUX_TYPE_IQ       4u
 #define WC_MUX_TYPE_HELLO    5u
 #define WC_MUX_TYPE_HOP_META 6u
+#define WC_MUX_TYPE_EVENT    7u
 
 #define WC_MUX_MAX_PAYLOAD    262144u   /* 256 KiB for non-IQ records */
 #define WC_MUX_MAX_IQ_PAYLOAD 16777216u /* 16 MiB for TYPE_IQ */
@@ -54,7 +55,8 @@ typedef enum {
     WC_MUX_ERR_BAD_IQ_FLAGS = -8,
     WC_MUX_ERR_BAD_HELLO_PROTOCOL = -9,
     WC_MUX_ERR_UNSUPPORTED_VERSION = -10,
-    WC_MUX_ERR_BAD_HOP_META = -11
+    WC_MUX_ERR_BAD_HOP_META = -11,
+    WC_MUX_ERR_BAD_EVENT = -12
 } wc_mux_status_t;
 
 typedef struct {
@@ -341,6 +343,16 @@ static inline size_t wc_mux_build_hop_meta(uint8_t *out, size_t out_cap, const w
     return WC_MUX_HDR_LEN + pos;
 }
 
+static inline size_t wc_mux_build_event(uint8_t *out, size_t out_cap, const char *json, size_t json_len) {
+    if (!out || !json || json_len < 2u || json_len > WC_MUX_MAX_PAYLOAD) return 0u;
+    if (out_cap < WC_MUX_HDR_LEN + json_len) return 0u;
+    if (json[0] != '{' || json[json_len - 1u] != '}') return 0u;
+    if (memchr(json, '\n', json_len) != NULL || memchr(json, '\r', json_len) != NULL) return 0u;
+    wc_mux_write_hdr(out, WC_MUX_TYPE_EVENT, (uint32_t)json_len);
+    memcpy(out + WC_MUX_HDR_LEN, json, json_len);
+    return WC_MUX_HDR_LEN + json_len;
+}
+
 static inline void wc_mux_set_err(char *err_buf, size_t err_cap, const char *msg) {
     if (err_buf && err_cap > 0u) {
         snprintf(err_buf, err_cap, "%s", msg);
@@ -356,7 +368,7 @@ static inline int wc_mux_mem_contains(const uint8_t *hay, size_t hay_len, const 
     return 0;
 }
 
-/* Normative WC-Mux record validator covering Types 1..6 and v2 refusal rules. */
+/* Normative WC-Mux record validator covering Types 1..7 and v2 refusal rules. */
 static inline wc_mux_status_t wc_mux_validate_record(const uint8_t *buf, size_t buf_len,
                                                      int strict_v2,
                                                      wc_mux_record_info_t *out,
@@ -372,7 +384,7 @@ static inline wc_mux_status_t wc_mux_validate_record(const uint8_t *buf, size_t 
     }
     uint8_t type = buf[2];
     uint32_t plen = wc_mux_get_u32_le(buf + 3);
-    if (type < WC_MUX_TYPE_FRAME || type > WC_MUX_TYPE_HOP_META) {
+    if (type < WC_MUX_TYPE_FRAME || type > WC_MUX_TYPE_EVENT) {
         if (err_buf && err_cap > 0u) {
             snprintf(err_buf, err_cap, "refused unknown wc-mux message type %u", (unsigned)type);
         }
@@ -471,6 +483,16 @@ static inline wc_mux_status_t wc_mux_validate_record(const uint8_t *buf, size_t 
                 wc_mux_mem_contains(payload, plen, "\"calibration_id\":null")) {
                 wc_mux_set_err(err_buf, err_cap, "TYPE_HOP_META dbm_cal requires non-null calibration_id");
                 return WC_MUX_ERR_BAD_HOP_META;
+            }
+            break;
+        case WC_MUX_TYPE_EVENT:
+            if (plen < 2u || payload[0] != '{' || payload[plen - 1u] != '}') {
+                wc_mux_set_err(err_buf, err_cap, "TYPE_EVENT payload is not a JSON object");
+                return WC_MUX_ERR_BAD_EVENT;
+            }
+            if (memchr(payload, '\n', plen) != NULL || memchr(payload, '\r', plen) != NULL) {
+                wc_mux_set_err(err_buf, err_cap, "TYPE_EVENT payload must be a single-line JSON object without newlines");
+                return WC_MUX_ERR_BAD_EVENT;
             }
             break;
         default:

@@ -21,7 +21,7 @@ Offset  Size  Field         Description
 
 ### Size & Resynchronization Rules
 - Leading non-protocol bytes before the first `"WC"` magic (e.g., SSH login banners) may be skipped only during initial stream sync.
-- `MAX_PAYLOAD` for non-IQ types (`1`, `2`, `3`, `5`): `262,144` bytes (256 KiB).
+- `MAX_PAYLOAD` for non-IQ types (`1`, `2`, `3`, `5`, `6`, `7`): `262,144` bytes (256 KiB).
 - `MAX_IQ_PAYLOAD` for `TYPE_IQ` (`4`): `16,777,216` bytes (16 MiB).
 - `MAX_FFT_POINTS`: `4096`.
 - A declared `payload_len` exceeding the applicable limit MUST cause the consumer to stop and return a framing error rather than allocating memory.
@@ -41,6 +41,7 @@ Offset  Size  Field         Description
 | `4` | `TYPE_IQ` | v1 + v2 | Raw complex IQ sample chunk with 24-byte LE header |
 | `5` | `TYPE_HELLO` | v2 | Versioned capability & session handshake (UTF-8 JSON payload) |
 | `6` | `TYPE_HOP_META` | v2 | Structured per-hop metadata (timestamps, usable span, gain state, calibration provenance) |
+| `7` | `TYPE_EVENT` | v2 | Live sideband NDJSON event (single UTF-8 JSON object: BLE, Zigbee/802.15.4, or Wi-Fi CSI) |
 
 Any other `type` value MUST be refused with an error naming the unexpected `type` byte.
 
@@ -167,6 +168,14 @@ Optional per-hop structured metadata record emitted immediately before a dwell's
 ```
 - On adapters whose signal strength is only valid while gain is held (e.g., A9000 / MT7925U), consumers MUST check `gain.held` before trusting per-hop RSSI comparisons.
 - `level_unit` MUST be `"dbfs"` unless `calibration_id` references a measured entry in `spec/calibration.json` (in which case `"dbm_cal"` is permitted).
+
+### Type 7 — `TYPE_EVENT` (Live Sideband NDJSON Event)
+Emitted on `--mux-stdout` during active sideband sessions (`--csi`, `--ble-demod`, `--zigbee-demod`). Payload is a single compact UTF-8 JSON object matching the `--events-json` NDJSON schema (`"kind"` in `{"ble", "zigbee", "csi"}`), with `payload_len <= 262,144` and **no trailing newline**:
+
+```json
+{"kind":"ble","ts_us":123456,"ch":37,"mhz":2402,"pdu":0,"addr":"02:11:22:33:44:55","random":true,"rssi_dbm":-62,"name":"Beacon","mfg_id":76}
+```
+- Empty payloads, non-JSON-object payloads, or payloads containing `\r` / `\n` MUST be refused.
 
 ---
 

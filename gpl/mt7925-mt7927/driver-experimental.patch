@@ -826,16 +826,17 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/mcu.h new/drivers/net/w
 diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c
 --- orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-17 09:02:02.272689006 -0600
 +++ new/drivers/net/wireless/mediatek/mt76/mt7925/pci.c	2026-12-17 09:02:02.274631500 -0600
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,9 @@
  #include "regd.h"
  #include "../dma.h"
  
++void mt7925e_wc_sdr_pre_unregister(struct mt792x_dev *dev);
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev);
 +
  static const struct pci_device_id mt7925_pci_device_table[] = {
  	{ PCI_DEVICE(PCI_VENDOR_ID_MEDIATEK, 0x7925),
  		.driver_data = (kernel_ulong_t)MT7925_FIRMWARE_WM },
-@@ -295,25 +297,39 @@
+@@ -295,25 +298,39 @@
  static u32 mt7925_rr(struct mt76_dev *mdev, u32 offset)
  {
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
@@ -880,7 +881,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  }
  
  static const struct mt792x_dma_layout mt7925_dma_layout = {
-@@ -702,9 +718,12 @@
+@@ -702,9 +719,12 @@
  	if (ret)
  		goto err_free_irq;
  
@@ -894,9 +895,10 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  
  	return 0;
  
-@@ -726,7 +745,9 @@
+@@ -726,7 +746,10 @@
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
  
++	mt7925e_wc_sdr_pre_unregister(dev);
  	set_bit(MT76_REMOVED, &mdev->phy.state);
 +	mt7925_rx14_attach_pci(dev, false);
  	mt7925e_unregister_device(dev);
@@ -923,7 +925,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,1979 @@
+@@ -24,6 +31,2131 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -2725,12 +2727,165 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	.llseek = default_llseek,
 +};
 +
++static DEFINE_MUTEX(wc27_lpf_lock);
++static bool wc27_lpf_saved;
++static bool wc27_lpf_manual;
++static int wc27_lpf_idx = -1;
++static u32 wc27_lpf_orig_p0;
++static u32 wc27_lpf_orig_p2;
++static u32 wc27_lpf_restore_mismatch;
++
++static int wc27_lpf_restore_locked(struct mt792x_dev *dev)
++{
++	u32 rb0 = 0, rb2 = 0, mismatch = 0;
++	int ret0, ret2;
++
++	if (!dev || !is_mt7927(&dev->mt76))
++		return -ENODEV;
++	if (!wc27_lpf_saved || !wc27_lpf_manual) {
++		wc27_lpf_manual = false;
++		wc27_lpf_idx = -1;
++		return 0;
++	}
++
++	dev->pm.enable = false;
++	__mt792x_mcu_drv_pmctrl(dev);
++
++	ret0 = wc27_rf_wr(dev, 0, 0x100, wc27_lpf_orig_p0, true);
++	ret2 = wc27_rf_wr(dev, 2, 0x100, wc27_lpf_orig_p2, true);
++	if (ret0 || wc27_rf_rd(dev, 0, 0x100, &rb0) || rb0 != wc27_lpf_orig_p0)
++		mismatch++;
++	if (ret2 || wc27_rf_rd(dev, 2, 0x100, &rb2) || rb2 != wc27_lpf_orig_p2)
++		mismatch++;
++
++	wc27_lpf_restore_mismatch = mismatch;
++	wc27_lpf_manual = false;
++	wc27_lpf_idx = -1;
++	return mismatch ? -EIO : 0;
++}
++
++static ssize_t wc_sdr_lpf_read(struct file *file, char __user *ubuf,
++			       size_t count, loff_t *ppos)
++{
++	char out[128];
++	u32 p0 = 0, p2 = 0;
++	const char *mode;
++	int idx, len;
++	u32 mismatch;
++
++	mutex_lock(&wc27_lpf_lock);
++	if (wc_sdr_dev && is_mt7927(&wc_sdr_dev->mt76)) {
++		wc_sdr_dev->pm.enable = false;
++		__mt792x_mcu_drv_pmctrl(wc_sdr_dev);
++		wc27_rf_rd(wc_sdr_dev, 0, 0x100, &p0);
++		wc27_rf_rd(wc_sdr_dev, 2, 0x100, &p2);
++	}
++	mode = wc27_lpf_manual ? "manual" : "auto";
++	idx = wc27_lpf_manual ? wc27_lpf_idx : -1;
++	mismatch = wc27_lpf_restore_mismatch;
++	mutex_unlock(&wc27_lpf_lock);
++
++	len = scnprintf(out, sizeof(out),
++			"mode=%s lpf_idx=%d p0_100=0x%x p2_100=0x%x restore_mismatch=%u\n",
++			mode, idx, p0, p2, mismatch);
++	return simple_read_from_buffer(ubuf, count, ppos, out, len);
++}
++
++static ssize_t wc_sdr_lpf_write(struct file *file, const char __user *ubuf,
++				size_t count, loff_t *ppos)
++{
++	char buf[32];
++	char *s;
++	u32 idx = 0;
++	int ret = 0;
++
++	if (!wc_sdr_dev || !is_mt7927(&wc_sdr_dev->mt76))
++		return -ENODEV;
++	if (count == 0 || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = 0;
++	s = strim(buf);
++
++	mutex_lock(&wc27_lpf_lock);
++	if (!wc_sdr_dev || !is_mt7927(&wc_sdr_dev->mt76)) {
++		mutex_unlock(&wc27_lpf_lock);
++		return -ENODEV;
++	}
++	if (!strcmp(s, "auto")) {
++		ret = wc27_lpf_restore_locked(wc_sdr_dev);
++		mutex_unlock(&wc27_lpf_lock);
++		return ret ? ret : count;
++	}
++	if (kstrtou32(s, 10, &idx) || idx > 4U) {
++		mutex_unlock(&wc27_lpf_lock);
++		return -EINVAL;
++	}
++
++	wc_sdr_dev->pm.enable = false;
++	__mt792x_mcu_drv_pmctrl(wc_sdr_dev);
++
++	if (!wc27_lpf_saved) {
++		u32 orig0 = 0, orig2 = 0;
++
++		ret = wc27_rf_rd(wc_sdr_dev, 0, 0x100, &orig0);
++		if (!ret)
++			ret = wc27_rf_rd(wc_sdr_dev, 2, 0x100, &orig2);
++		if (ret) {
++			mutex_unlock(&wc27_lpf_lock);
++			return ret;
++		}
++		wc27_lpf_orig_p0 = orig0;
++		wc27_lpf_orig_p2 = orig2;
++		wc27_lpf_saved = true;
++	}
++
++	ret = wc27_rf_wr(wc_sdr_dev, 0, 0x100, idx, true);
++	if (!ret)
++		ret = wc27_rf_wr(wc_sdr_dev, 2, 0x100, idx, true);
++	if (!ret) {
++		wc27_lpf_restore_mismatch = 0;
++		wc27_lpf_manual = true;
++		wc27_lpf_idx = (int)idx;
++	}
++	mutex_unlock(&wc27_lpf_lock);
++	return ret ? ret : count;
++}
++
++static const struct file_operations wc_sdr_lpf_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.read = wc_sdr_lpf_read,
++	.write = wc_sdr_lpf_write,
++	.llseek = default_llseek,
++};
++
 +static const struct file_operations wc_iq_live_fops = {
 +	.owner = THIS_MODULE,
 +	.open = simple_open,
 +	.read = wc_iq_live_read,
 +	.llseek = default_llseek,
 +};
++
++static void wc_sdr_create_debugfs(struct mt792x_dev *dev)
++{
++	if (wc_iq_dentry)
++		return;
++	wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL);
++	debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL,
++				 &wc_iq_live_fops, sizeof(wc_iq_buf));
++	debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL,
++				 &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES);
++	debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops);
++	debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops);
++	debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL,
++			    &wc_sdr_rate_msps_fops);
++	debugfs_create_file("gain", 0444, wc_iq_dentry, NULL, &wc_sdr_gain_fops);
++	if (dev && is_mt7927(&dev->mt76))
++		debugfs_create_file("lpf", 0600, wc_iq_dentry, NULL,
++				    &wc_sdr_lpf_fops);
++}
 +
 +
 +static void mt7925e_wc_dlm_read16k(struct mt792x_dev *dev)
@@ -2753,7 +2908,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	ops->wr(mdev, MT_HIF_REMAP_L1, l1);
 +	ops->rr(mdev, MT_HIF_REMAP_L1);
 +	if (!wc_iq_dentry)
-+		{ wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL); debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL, &wc_iq_live_fops, sizeof(wc_iq_buf)); debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL, &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES); debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops); debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops); debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL, &wc_sdr_rate_msps_fops); }
++		wc_sdr_create_debugfs(dev);
 +}
 +
 +static void mt7925e_wc_nonce_read(struct mt792x_dev *dev, u32 words[10])
@@ -2882,8 +3037,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +if (wc_nonce_trial == 3 && passed) {
 +		wc_sdr_dev = dev;
-+		if (!wc_iq_dentry)
-+			{ wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL); debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL, &wc_iq_live_fops, sizeof(wc_iq_buf)); debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL, &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES); debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops); debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops); debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL, &wc_sdr_rate_msps_fops); }
++		wc_sdr_create_debugfs(dev);
 +		dev_info(mdev->dev, "WC SDR: resident RV32I engine READY (/sys/kernel/debug/wc_mt7925_sdr/iq)\n");
 +		return 1;
 +	}
@@ -2903,7 +3057,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +2025,87 @@
+@@ -45,9 +2177,109 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  
@@ -2922,15 +3076,13 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			dput(stale);
 +		}
 +		wc_sdr_dev = dev;
-+		wc_iq_dentry = debugfs_create_dir("wc_mt7925_sdr", NULL);
-+		debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL,
-+					 &wc_iq_live_fops, sizeof(wc_iq_buf));
-+		debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL,
-+					 &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES);
-+		debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops);
-+		debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops);
-+		debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL, &wc_sdr_rate_msps_fops);
-+		debugfs_create_file("gain", 0444, wc_iq_dentry, NULL, &wc_sdr_gain_fops);
++		mutex_lock(&wc27_lpf_lock);
++		wc27_lpf_saved = false;
++		wc27_lpf_manual = false;
++		wc27_lpf_idx = -1;
++		wc27_lpf_restore_mismatch = 0;
++		mutex_unlock(&wc27_lpf_lock);
++		wc_sdr_create_debugfs(dev);
 +		dev_info(dev->mt76.dev, "WC MT7927 SDR ready (/sys/kernel/debug/wc_mt7925_sdr/iq)\n");
 +	}
  
@@ -2938,6 +3090,22 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  
  	return err;
  }
++
++void mt7925e_wc_sdr_pre_unregister(struct mt792x_dev *dev)
++{
++	struct dentry *dentry;
++
++	mutex_lock(&wc27_lpf_lock);
++	if (wc_sdr_dev == dev && is_mt7927(&dev->mt76))
++		wc27_lpf_restore_locked(dev);
++	if (wc_sdr_dev == dev)
++		wc_sdr_dev = NULL;
++	dentry = wc_iq_dentry;
++	wc_iq_dentry = NULL;
++	mutex_unlock(&wc27_lpf_lock);
++
++	debugfs_remove_recursive(dentry);
++}
 +
 +void mt7925e_wc_sdr_cleanup(struct mt792x_dev *dev)
 +{
@@ -2990,4 +3158,12 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	wc_sdr_cur_band = 0;
 +	wc_sdr_in_2g = false;
 +	wc25_orig_saved = false;
++	mutex_lock(&wc27_lpf_lock);
++	wc27_lpf_saved = false;
++	wc27_lpf_manual = false;
++	wc27_lpf_idx = -1;
++	wc27_lpf_orig_p0 = 0;
++	wc27_lpf_orig_p2 = 0;
++	wc27_lpf_restore_mismatch = 0;
++	mutex_unlock(&wc27_lpf_lock);
 +}
