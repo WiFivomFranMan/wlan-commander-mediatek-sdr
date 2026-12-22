@@ -895,7 +895,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci.c new/drivers/net/w
  
  	return 0;
  
-@@ -726,7 +746,10 @@
+@@ -725,8 +745,11 @@
+ 	struct mt76_dev *mdev = pci_get_drvdata(pdev);
  	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
  
 +	mt7925e_wc_sdr_pre_unregister(dev);
@@ -925,7 +926,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  #include "mcu.h"
  
  static int
-@@ -24,6 +31,2131 @@
+@@ -24,6 +31,2266 @@
  	return mt76_tx_queue_skb_raw(dev, mdev->q_mcu[txq], skb, 0);
  }
  
@@ -1171,6 +1172,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +#define WC27_BURST_MAX_CHUNKS 4096U /* max 4096 x 4 KiB Path0 = 16 MiB = 209.72 ms @ 20 Msps */
 +#define WC27_BURST_MAX_BYTES (WC27_BURST_MAX_CHUNKS * 8192U)
++#define WC27_LONG_MAX_CHUNKS 8704U /* 160 Msps only: 71 MB = 111 ms, one beacon interval and a long beacon */
 +#define MT7925_WC_SPECTRUM_CMD (__MCU_CMD_FIELD_UNI | __MCU_CMD_FIELD_WM | 0x30)
 +static DEFINE_MUTEX(wc27_burst_lock);
 +static u32 *wc27_burst_buf;
@@ -1207,6 +1209,36 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +static u32 wc27_direct_start;
 +static u32 wc27_direct_chunks;
 +static u32 wc27_direct_rearmed;
++
++/* IQ buffers come from memory the card can reach directly. Mapping ordinary GFP_DMA32 pages is not
++ * enough on hosts whose PCIe window is smaller than 4 GiB (2 GiB on a Raspberry Pi 5): those go
++ * through the swiotlb pool, which costs a copy of every sample and holds only 64 MiB.
++ */
++static u32 *wc_iq_buf_alloc(struct device *d, dma_addr_t *dma, size_t size)
++{
++	struct page *page = dma_alloc_pages(d, size, dma, DMA_FROM_DEVICE, GFP_KERNEL | __GFP_NOWARN);
++
++	if (!page)
++		return NULL;
++	memset(page_address(page), 0, size);
++	dma_sync_single_for_device(d, *dma, size, DMA_FROM_DEVICE);
++	return page_address(page);
++}
++
++static void wc_iq_buf_free(struct device *d, u32 *buf, dma_addr_t dma, size_t size)
++{
++	dma_free_pages(d, size, virt_to_page(buf), dma, DMA_FROM_DEVICE);
++}
++
++/* Long 160 Msps bursts: every buffer the card has filled is swapped for a fresh one from this pool,
++ * so the burst can outlast the ring without copying a sample while it runs. Afterwards entry n is
++ * chunk n of the burst.
++ */
++static u32 **wc27_long_slot;
++static dma_addr_t *wc27_long_dma;
++static u32 wc27_long_cnt;
++static u32 wc27_long_filled;	/* chunks of the last burst that belong to the CPU */
++static u32 wc27_long_returned;	/* of those, already given back to the device */
 +
 +static int wc27_send_spectrum(struct mt792x_dev *dev, bool enable, u32 ring,
 +			      u32 length_samples, u32 bw, u32 phy_idx)
@@ -1366,6 +1398,68 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	return bad;
 +}
 +
++static void wc27_long_free(struct mt792x_dev *dev)
++{
++	u32 i;
++
++	for (i = 0; i < wc27_long_cnt; i++)
++		wc_iq_buf_free(dev->mt76.dev, wc27_long_slot[i], wc27_long_dma[i], 8192U);
++	kvfree(wc27_long_slot);
++	kvfree(wc27_long_dma);
++	wc27_long_slot = NULL;
++	wc27_long_dma = NULL;
++	wc27_long_cnt = 0;
++	wc27_long_filled = 0;
++	wc27_long_returned = 0;
++}
++
++static int wc27_long_alloc(struct mt792x_dev *dev)
++{
++	struct device *d = dev->mt76.dev;
++
++	if (wc27_long_cnt == WC27_LONG_MAX_CHUNKS)
++		return 0;
++	wc27_long_slot = kvcalloc(WC27_LONG_MAX_CHUNKS, sizeof(*wc27_long_slot), GFP_KERNEL);
++	wc27_long_dma = kvcalloc(WC27_LONG_MAX_CHUNKS, sizeof(*wc27_long_dma), GFP_KERNEL);
++	if (!wc27_long_slot || !wc27_long_dma)
++		goto err;
++	for (; wc27_long_cnt < WC27_LONG_MAX_CHUNKS; wc27_long_cnt++) {
++		wc27_long_slot[wc27_long_cnt] = wc_iq_buf_alloc(d, &wc27_long_dma[wc27_long_cnt], 8192U);
++		if (!wc27_long_slot[wc27_long_cnt])
++			goto err;
++	}
++	return 0;
++err:
++	wc27_long_free(dev);
++	return -ENOMEM;
++}
++
++/* Give the buffers of the last long burst back to the device, whether or not they were read. */
++static void wc27_long_return(struct mt792x_dev *dev)
++{
++	for (; wc27_long_returned < wc27_long_filled; wc27_long_returned++)
++		dma_sync_single_for_device(dev->mt76.dev, wc27_long_dma[wc27_long_returned],
++					   8192U, DMA_FROM_DEVICE);
++	wc27_long_filled = 0;
++	wc27_long_returned = 0;
++}
++
++/* Swap the finished buffer at the ring tail for fresh pool entry `n`. */
++static void wc27_long_swap(u32 n)
++{
++	u32 t = wc27_rx_tail;
++
++	swap(wc27_rx_slot[t], wc27_long_slot[n]);
++	swap(wc27_rx_slot_dma[t], wc27_long_dma[n]);
++	wc27_rx_desc[t].buf0 = cpu_to_le32(lower_32_bits(wc27_rx_slot_dma[t]));
++	wc27_rx_desc[t].buf1 = cpu_to_le32(upper_32_bits(wc27_rx_slot_dma[t]) & 0xfU);
++	wc27_rx_desc[t].info = 0;
++	dma_wmb();
++	wc27_rx_desc[t].ctrl = cpu_to_le32(8192U << 16);
++	wc27_rx_cidx = t;
++	wc27_rx_tail = (t + 1U) & (WC27_DMA_RING_CNT - 1U);
++}
++
 +static int wc27_capture_burst(struct mt792x_dev *dev)
 +{
 +	struct mt76_dev *mdev = &dev->mt76;
@@ -1377,7 +1471,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	bool band0 = (wc27_last_band == 2);
 +	bool mimo_2ch = (mimo && !band0);
 +	bool mimo_b0 = (mimo && band0);
-+	bool linear_4b, decim2;
++	bool linear_4b, decim2, longb;
 +	u32 uni_bw, dma_chunks, chunk_words;
 +	u64 max_dt_ns;
 +	const u32 ring_cnt = WC27_DMA_RING_CNT;
@@ -1402,6 +1496,8 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	 * and clocks at ~2x Band 1 (uni_bw=0 -> ~40 Msps, uni_bw=1 -> ~80 Msps).
 +	 * Never enable linear_4b on Band 0 or half of every line is zero padding. */
 +	linear_4b = (!mimo && !band0 && bw == 3U);
++	if (linear_4b)
++		n_chunks = clamp_t(u32, READ_ONCE(wc_burst_chunks), 64U, WC27_LONG_MAX_CHUNKS) & ~1U;
 +	decim2 = (band0 && bw == 0U);
 +	if (mimo_2ch) {
 +		uni_bw = bw;
@@ -1436,7 +1532,14 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
 +		wc27_direct_ring = false;
 +	}
-+	if (!(linear_4b && dma_chunks < ring_cnt) && !wc27_burst_buf) {
++	longb = (linear_4b && dma_chunks >= ring_cnt);
++	wc27_long_return(dev);
++	if (longb) {
++		ret = wc27_long_alloc(dev);
++		if (ret)
++			return ret;
++	}
++	if (!linear_4b && !wc27_burst_buf) {
 +		wc27_burst_buf = vmalloc(WC27_BURST_MAX_BYTES);
 +		if (!wc27_burst_buf)
 +			return -ENOMEM;
@@ -1452,16 +1555,9 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		if (!wc27_rx_desc)
 +			return -ENOMEM;
 +		for (i = 0; i < ring_cnt; i++) {
-+			wc27_rx_slot[i] = (u32 *)__get_free_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO, 1);
++			wc27_rx_slot[i] = wc_iq_buf_alloc(mdev->dev, &wc27_rx_slot_dma[i], 8192U);
 +			if (!wc27_rx_slot[i])
 +				goto err_dma_alloc;
-+			wc27_rx_slot_dma[i] = dma_map_single(mdev->dev, wc27_rx_slot[i],
-+							     8192U, DMA_FROM_DEVICE);
-+			if (dma_mapping_error(mdev->dev, wc27_rx_slot_dma[i])) {
-+				free_pages((unsigned long)wc27_rx_slot[i], 1);
-+				wc27_rx_slot[i] = NULL;
-+				goto err_dma_alloc;
-+			}
 +			wc27_rx_desc[i].buf0 = cpu_to_le32(lower_32_bits(wc27_rx_slot_dma[i]));
 +			wc27_rx_desc[i].ctrl = cpu_to_le32(8192U << 16);
 +			wc27_rx_desc[i].buf1 = cpu_to_le32(upper_32_bits(wc27_rx_slot_dma[i]) & 0xfU);
@@ -1518,7 +1614,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		unsigned long irq_flags = 0;
 +		bool irq_masked;
 +		bool direct_zero_copy = (linear_4b && dma_chunks < ring_cnt);
-+		bool inloop_reap = (dma_chunks >= ring_cnt);
++		bool inloop_reap = (dma_chunks >= ring_cnt && !longb);
 +		u32 start_tail = wc27_rx_tail;
 +
 +		preempt_disable();
@@ -1580,6 +1676,21 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			ops->wr(mdev, 0x002308, wc27_tx_cidx);
 +			half ^= 1U;
 +
++			if (longb && reaped < chunk) {
++				u32 budget = 4U;
++
++				while (budget-- && reaped < chunk &&
++				       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
++					wc27_long_swap(reaped++);
++					rx_pending_kick++;
++				}
++				if (rx_pending_kick >= 8U) {
++					wmb();
++					ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++					rx_pending_kick = 0;
++				}
++			}
++
 +			/* Zero-MMIO RX reap only needed if burst exceeds HW ring capacity */
 +			if (inloop_reap &&
 +			    (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
@@ -1623,7 +1734,23 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			local_irq_restore(irq_flags);
 +		preempt_enable();
 +
-+		if (direct_zero_copy) {
++		if (longb) {
++			for (tries = 0; tries < 200 && reaped < dma_chunks; tries++) {
++				while (reaped < dma_chunks &&
++				       (le32_to_cpu(READ_ONCE(wc27_rx_desc[wc27_rx_tail].ctrl)) & BIT(31))) {
++					wc27_long_swap(reaped++);
++					rx_pending_kick++;
++				}
++				if (reaped < dma_chunks)
++					udelay(5);
++			}
++			if (rx_pending_kick) {
++				wmb();
++				ops->wr(mdev, 0x0d4508, wc27_rx_cidx);
++				rx_pending_kick = 0;
++			}
++			wc27_long_filled = reaped;
++		} else if (direct_zero_copy) {
 +			/* Wait for all HRX0 descriptors to complete; wc27_iq_burst_read()
 +			 * copies directly from wc27_rx_slot[] to userspace with zero memcpy! */
 +			for (tries = 0; tries < 200 && reaped < dma_chunks; tries++) {
@@ -1693,7 +1820,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +
 +	wc27_wr(dev, 0x88009028, 0x00000400);
 +	wc27_wr(dev, 0x88009004, 0);
-+	if (linear_4b && !wc27_direct_ring) {
++	if (linear_4b && !wc27_direct_ring && !longb) {
 +		const u64 *buf64 = (const u64 *)wc27_burst_buf;
 +		u32 n64 = reaped * 1024U;
 +		for (i = 0; i < n64; i++) {
@@ -1713,9 +1840,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +err_dma_alloc:
 +	for (i = 0; i < ring_cnt; i++) {
 +		if (wc27_rx_slot[i]) {
-+			dma_unmap_single(mdev->dev, wc27_rx_slot_dma[i],
-+					 8192U, DMA_FROM_DEVICE);
-+			free_pages((unsigned long)wc27_rx_slot[i], 1);
++			wc_iq_buf_free(mdev->dev, wc27_rx_slot[i], wc27_rx_slot_dma[i], 8192U);
 +			wc27_rx_slot[i] = NULL;
 +		}
 +	}
@@ -1806,16 +1931,9 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			return -ENOMEM;
 +		wc_dma_desc_cnt = ring_cnt;
 +		for (i = 0; i < ring_cnt; i++) {
-+			wc25_rx_slot[i] = (u32 *)__get_free_page(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
++			wc25_rx_slot[i] = wc_iq_buf_alloc(mdev->dev, &wc25_rx_slot_dma[i], 4096U);
 +			if (!wc25_rx_slot[i])
 +				goto err_dma_alloc_25;
-+			wc25_rx_slot_dma[i] = dma_map_single(mdev->dev, wc25_rx_slot[i],
-+							     4096U, DMA_FROM_DEVICE);
-+			if (dma_mapping_error(mdev->dev, wc25_rx_slot_dma[i])) {
-+				free_page((unsigned long)wc25_rx_slot[i]);
-+				wc25_rx_slot[i] = NULL;
-+				goto err_dma_alloc_25;
-+			}
 +			wc27_rx_desc[i].buf0 = cpu_to_le32(lower_32_bits(wc25_rx_slot_dma[i]));
 +			wc27_rx_desc[i].ctrl = cpu_to_le32(4096U << 16);
 +			wc27_rx_desc[i].buf1 = cpu_to_le32(upper_32_bits(wc25_rx_slot_dma[i]) & 0xfU);
@@ -2066,9 +2184,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +err_dma_alloc_25:
 +	for (i = 0; i < ring_cnt; i++) {
 +		if (wc25_rx_slot[i]) {
-+			dma_unmap_single(mdev->dev, wc25_rx_slot_dma[i],
-+					 4096U, DMA_FROM_DEVICE);
-+			free_page((unsigned long)wc25_rx_slot[i]);
++			wc_iq_buf_free(mdev->dev, wc25_rx_slot[i], wc25_rx_slot_dma[i], 4096U);
 +			wc25_rx_slot[i] = NULL;
 +		}
 +	}
@@ -2098,7 +2214,27 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +			return cap_ret;
 +		}
 +	}
-+	if (wc27_direct_ring) {
++	if (wc27_long_filled) {
++		size_t pos = *ppos, copied = 0, avail;
++
++		avail = pos < wc27_burst_bytes ? min_t(size_t, count, wc27_burst_bytes - pos) : 0;
++		ret = 0;
++		while (copied < avail) {
++			u32 n = (u32)((pos + copied) >> 13), off = (u32)((pos + copied) & 8191U);
++			size_t len = min_t(size_t, avail - copied, 8192U - off);
++
++			dma_sync_single_for_cpu(wc_sdr_dev->mt76.dev, wc27_long_dma[n], 8192U, DMA_FROM_DEVICE);
++			if (copy_to_user(ubuf + copied, (const u8 *)wc27_long_slot[n] + off, len)) {
++				ret = -EFAULT;
++				break;
++			}
++			copied += len;
++		}
++		if (!ret) {
++			*ppos = pos + copied;
++			ret = copied;
++		}
++	} else if (wc27_direct_ring) {
 +		loff_t pos = *ppos;
 +		size_t avail, copied = 0;
 +		struct mt76_dev *mdev = &wc_sdr_dev->mt76;
@@ -2876,7 +3012,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	debugfs_create_file_size("iq", 0444, wc_iq_dentry, NULL,
 +				 &wc_iq_live_fops, sizeof(wc_iq_buf));
 +	debugfs_create_file_size("iq_burst", 0444, wc_iq_dentry, NULL,
-+				 &wc27_iq_burst_fops, WC27_BURST_MAX_BYTES);
++				 &wc27_iq_burst_fops, WC27_LONG_MAX_CHUNKS * 8192U);
 +	debugfs_create_file("rw", 0600, wc_iq_dentry, NULL, &wc_sdr_rw_fops);
 +	debugfs_create_file("freq", 0600, wc_iq_dentry, NULL, &wc_sdr_freq_fops);
 +	debugfs_create_file("rate_msps", 0444, wc_iq_dentry, NULL,
@@ -3057,7 +3193,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  int mt7925e_mcu_init(struct mt792x_dev *dev)
  {
  	static const struct mt76_mcu_ops mt7925_mcu_ops = {
-@@ -45,9 +2177,109 @@
+@@ -45,9 +2312,106 @@
  
  	mt76_rmw_field(dev, dev->pcie_reg->pm, MT_PCIE_MAC_PM_L0S_DIS, 1);
  
@@ -3089,7 +3225,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
  	mt76_queue_tx_cleanup(dev, dev->mt76.q_mcu[MT_MCUQ_FWDL], false);
  
  	return err;
- }
++}
 +
 +void mt7925e_wc_sdr_pre_unregister(struct mt792x_dev *dev)
 +{
@@ -3117,6 +3253,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	vfree(wc27_burst_buf);
 +	wc27_burst_buf = NULL;
 +	wc27_burst_bytes = 0;
++	wc27_long_free(dev);
 +	if (wc27_rx_desc) {
 +		u32 desc_cnt = wc_dma_desc_cnt ? wc_dma_desc_cnt :
 +			       (is_mt7927(&dev->mt76) ? WC27_DMA_RING_CNT : WC25_DMA_RING_CNT);
@@ -3129,9 +3266,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		u32 i;
 +		for (i = 0; i < WC27_DMA_RING_CNT; i++) {
 +			if (wc27_rx_slot[i]) {
-+				dma_unmap_single(dev->mt76.dev, wc27_rx_slot_dma[i],
-+						 8192U, DMA_FROM_DEVICE);
-+				free_pages((unsigned long)wc27_rx_slot[i], 1);
++				wc_iq_buf_free(dev->mt76.dev, wc27_rx_slot[i], wc27_rx_slot_dma[i], 8192U);
 +				wc27_rx_slot[i] = NULL;
 +			}
 +		}
@@ -3140,9 +3275,7 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +		u32 i;
 +		for (i = 0; i < WC25_DMA_RING_CNT; i++) {
 +			if (wc25_rx_slot[i]) {
-+				dma_unmap_single(dev->mt76.dev, wc25_rx_slot_dma[i],
-+						 4096U, DMA_FROM_DEVICE);
-+				free_page((unsigned long)wc25_rx_slot[i]);
++				wc_iq_buf_free(dev->mt76.dev, wc25_rx_slot[i], wc25_rx_slot_dma[i], 4096U);
 +				wc25_rx_slot[i] = NULL;
 +			}
 +		}
@@ -3166,4 +3299,4 @@ diff -ruN orig/drivers/net/wireless/mediatek/mt76/mt7925/pci_mcu.c new/drivers/n
 +	wc27_lpf_orig_p2 = 0;
 +	wc27_lpf_restore_mismatch = 0;
 +	mutex_unlock(&wc27_lpf_lock);
-+}
+ }

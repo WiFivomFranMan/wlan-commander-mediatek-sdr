@@ -458,8 +458,9 @@ static void run_mimo_2rx_tests(void) {
         apply_cfo(c1_r, c1_i, n20, +11500.0f, 20e6f, 2.1f);
 
         uint32_t rng = 0x51500001u;
-        add_awgn(c0_r, c0_i, n20, 14.0f, &rng);
-        add_awgn(c1_r, c1_i, n20, 14.0f, &rng);
+        /* The single-chain decoder weights soft bits by |H|^2 and survives this notch at 14. */
+        add_awgn(c0_r, c0_i, n20, 20.0f, &rng);
+        add_awgn(c1_r, c1_i, n20, 20.0f, &rng);
 
         wc_ofdm_ctx_t *ctx = wc_ofdm_create(20);
         assert(ctx != NULL);
@@ -503,7 +504,7 @@ static void run_mimo_2rx_tests(void) {
         free(clean_r); free(clean_i); free(c0_r); free(c0_i); free(c1_r); free(c1_i);
     }
 
-    /* 2. 20-seed AWGN +3 dB threshold test (SISO0 <=25%, SISO1 <=25%, 2-RX MRC >=95%) */
+    /* 2. 20-seed AWGN +3 dB threshold test (SISO0 <=70%, SISO1 <=70%, 2-RX MRC >=95%) */
     {
         const size_t n20 = 3600u;
         const size_t pad0 = 300u;
@@ -535,9 +536,9 @@ static void run_mimo_2rx_tests(void) {
             apply_cfo(c1_r, c1_i, n20, +7500.0f, 20e6f, 1.9f);
             uint32_t r0 = 0x10000u + (uint32_t)seed * 997u;
             uint32_t r1 = 0x90000u + (uint32_t)seed * 997u;
-            /* sigma_comp = 47.5 (~4.5 dB SNR per chain, ~7.5 dB post-MRC for QPSK R=1/2) */
-            add_awgn(c0_r, c0_i, n20, 47.5f, &r0);
-            add_awgn(c1_r, c1_i, n20, 47.5f, &r1);
+            /* sigma_comp = 50 (~4 dB SNR per chain, ~7 dB post-MRC for QPSK R=1/2) */
+            add_awgn(c0_r, c0_i, n20, 50.0f, &r0);
+            add_awgn(c1_r, c1_i, n20, 50.0f, &r1);
 
             rx_log_t l0 = {0}, l1 = {0}, l2 = {0};
             if (wc_ofdm_process_cf32(ctx, c0_r, c0_i, n20, 3000ULL, 5180, -95.0f, NULL, &l0) == 1u) ok0++;
@@ -546,7 +547,7 @@ static void run_mimo_2rx_tests(void) {
         }
         printf("  20-seed AWGN +3 dB threshold: SISO0=%d/20 (%d%%) SISO1=%d/20 (%d%%) 2RX-MRC=%d/20 (%d%%)\n",
                ok0, ok0 * 5, ok1, ok1 * 5, ok_mrc, ok_mrc * 5);
-        assert(ok0 <= 5 && ok1 <= 5 && ok_mrc >= 19);
+        assert(ok0 <= 14 && ok1 <= 14 && ok_mrc >= 19);
 
         wc_ofdm_destroy(ctx);
         free(clean_r); free(clean_i); free(c0_r); free(c0_i); free(c1_r); free(c1_i);
@@ -962,6 +963,78 @@ static void run_cck_tests(void) {
     printf("  Clause 16 CCK (5.5/11 Mbps, long/short, SERVICE LE, AWGN, 2x2 dedup): ALL PASSED\n");
 }
 
+/* Long recordings are decoded in short chunks. Whatever the position of a packet relative to the
+ * chunks, it must be decoded exactly once, and beacons-only must drop everything else. */
+static void run_stream_tests(void) {
+    printf("\n=== Testing chunked decoding, beacons-only and sensitivity ===\n");
+    const uint32_t M = 8u;
+    const size_t n20 = 24000u;
+    float *s_r = (float *)calloc(n20, sizeof(float)), *s_i = (float *)calloc(n20, sizeof(float));
+    float *wb_r = (float *)calloc(n20 * M, sizeof(float)), *wb_i = (float *)calloc(n20 * M, sizeof(float));
+    assert(s_r && s_i && wb_r && wb_i);
+
+    size_t at = 37u;
+    int sent = 0, beacons = 0;
+    while (at + 2500u < n20) {
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-STREAM", (uint8_t)sent);
+        if (sent % 3 == 2) { /* a data frame: same bytes, other type, new FCS */
+            mpdu[0] = 0x08;
+            uint32_t c = wc_ofdm_crc32(mpdu, mlen - 4u);
+            for (int b = 0; b < 4; b++) mpdu[mlen - 4u + (size_t)b] = (uint8_t)(c >> (8 * b));
+        } else {
+            beacons++;
+        }
+        at += synth_ofdm_20m(mpdu, mlen, 0x0d, 1, 1, 2, 48, 24, s_r + at, s_i + at) + 211u;
+        sent++;
+    }
+    mix_into_wideband(s_r, s_i, n20, wb_r, wb_i, n20 * M, M, -30.0f, 9000.0f, 1000.0f, 0u);
+    uint32_t rng = 0x77001u;
+    add_awgn(wb_r, wb_i, n20 * M, 40.0f, &rng);
+
+    wc_ofdm_ctx_t *ctx = wc_ofdm_create(160);
+    assert(ctx != NULL);
+    size_t all = wc_ofdm_process_cf32(ctx, wb_r, wb_i, n20 * M, 0u, 6185, -95.0f, NULL, NULL);
+    wc_ofdm_beacons_only(ctx, 1);
+    size_t only = wc_ofdm_process_cf32(ctx, wb_r, wb_i, n20 * M, 0u, 6185, -95.0f, NULL, NULL);
+    printf("  %d packets, %d of them beacons: decoded %zu, beacons-only %zu\n", sent, beacons, all, only);
+    assert(sent > 8 && all == (size_t)sent && only == (size_t)beacons);
+
+    /* A steady tone on the channel must not hide a beacon or be taken for one. */
+    for (size_t k = 0; k < n20 * M; k++) {
+        float a = 2.0f * (float)M_PI * (float)((k * 13u) % 16u) / 16.0f; /* -30 MHz */
+        wb_r[k] += 22.0f * cosf(a);
+        wb_i[k] += 22.0f * sinf(a);
+    }
+    only = wc_ofdm_process_cf32(ctx, wb_r, wb_i, n20 * M, 0u, 6185, -95.0f, NULL, NULL);
+    printf("  with a tone 14 dB below the signal: %zu\n", only);
+    assert(only == (size_t)beacons);
+    wc_ofdm_destroy(ctx);
+
+    /* 6 Mbps at 3 dB SNR, frequency offset 100 kHz. */
+    ctx = wc_ofdm_create(20);
+    assert(ctx != NULL);
+    int ok = 0;
+    for (int seed = 0; seed < 20; seed++) {
+        uint8_t mpdu[256];
+        size_t mlen = build_beacon_mpdu(mpdu, "WC-WEAK", 0x55);
+        memset(s_r, 0, 4000u * sizeof(float));
+        memset(s_i, 0, 4000u * sizeof(float));
+        synth_ofdm_20m(mpdu, mlen, 0x0d, 1, 1, 2, 48, 24, s_r + 500 + seed, s_i + 500 + seed);
+        float p = 0.0f;
+        for (int k = 700; k < 1700; k++) p += (s_r[k] * s_r[k] + s_i[k] * s_i[k]) / 1000.0f;
+        apply_cfo(s_r, s_i, 4000u, 100e3f, 20e6f, 0.7f);
+        uint32_t r = 0x4000u + (uint32_t)seed * 641u;
+        for (size_t k = 0; k < 4000u; k++) { s_r[k] *= 1000.0f; s_i[k] *= 1000.0f; }
+        add_awgn(s_r, s_i, 4000u, 1000.0f * sqrtf(p / 2.0f / powf(10.0f, 0.3f)), &r);
+        if (wc_ofdm_process_cf32(ctx, s_r, s_i, 4000u, 0u, 5180, -95.0f, NULL, NULL) == 1u) ok++;
+    }
+    printf("  6 Mbps beacon at 3 dB SNR: %d/20\n", ok);
+    assert(ok >= 18);
+    wc_ofdm_destroy(ctx);
+    free(s_r); free(s_i); free(wb_r); free(wb_i);
+}
+
 int main(void) {
     /* Test 1: 160 Msps (8 x 20 MHz), 4 simultaneous beacons at 6/12/24/36 Mbps */
     {
@@ -975,6 +1048,8 @@ int main(void) {
         const int ndbps[4]      = { 24, 48, 96, 144 };
         run_wideband_test(160, 5250, offsets, ssids, rcodes, nbpsc, cnum, cden, ncbps, ndbps, 4);
     }
+
+    run_stream_tests();
 
     /* Test 2: 320 Msps (16 x 20 MHz), 4 simultaneous 6 GHz beacons across full 320 MHz */
     {

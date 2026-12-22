@@ -39,6 +39,10 @@ typedef struct wc_ofdm_ctx wc_ofdm_ctx_t;
 wc_ofdm_ctx_t *wc_ofdm_create(uint32_t rate_msps);
 void wc_ofdm_destroy(wc_ofdm_ctx_t *ctx);
 
+/* With on != 0, decode only beacons and probe responses: the first bytes of each packet are decoded
+ * on their own and any other packet is skipped. Much faster on a busy channel. */
+void wc_ofdm_beacons_only(wc_ofdm_ctx_t *ctx, int on);
+
 /* Demodulate a wideband float I/Q buffer (length n_samp at ctx->rate_msps).
  * center_mhz is the wideband LO center (e.g. 5250 for 5170..5330 MHz).
  * cal_db is the power calibration offset in dB (dBm = 10*log10(mean_iq_pwr) + cal_db).
