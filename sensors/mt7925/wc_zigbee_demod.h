@@ -34,6 +34,7 @@ typedef struct {
     uint16_t channel_mhz;    /* IEEE 802.15.4 center frequency (2405..2480 MHz) */
     uint8_t  channel;        /* IEEE 802.15.4 channel index (11..26) */
     uint8_t  frame_type;     /* MAC FCF frame type (0=Beacon, 1=Data, 2=Ack, 3=Cmd, ...) */
+    uint8_t  secured;        /* Non-zero if the FCF Security Enabled bit is set */
     uint8_t  seq_num;        /* MAC Sequence Number (0 if suppressed) */
     uint8_t  has_seq;        /* Non-zero if sequence number field is present */
     uint8_t  has_dst_pan;    /* Non-zero if Destination PAN ID is present */

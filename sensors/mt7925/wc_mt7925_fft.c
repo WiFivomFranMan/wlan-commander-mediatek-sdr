@@ -779,7 +779,7 @@ static int format_zigbee_event_json(const wc_zigbee_pkt_t *pkt, char *buf, size_
     int n = snprintf(buf, cap,
                      "{\"kind\":\"zigbee\",\"ts_us\":%llu,\"ch\":%u,\"mhz\":%u,"
                      "\"type\":%u,\"seq\":%u,\"dst_pan\":%s,"
-                     "\"src_addr\":%s,\"dst_addr\":%s,\"len\":%u,\"rssi_dbm\":%d}",
+                     "\"src_addr\":%s,\"dst_addr\":%s,\"secured\":%s,\"len\":%u,\"rssi_dbm\":%d}",
                      (unsigned long long)pkt->ts_us,
                      (unsigned)pkt->channel,
                      (unsigned)pkt->channel_mhz,
@@ -788,6 +788,7 @@ static int format_zigbee_event_json(const wc_zigbee_pkt_t *pkt, char *buf, size_
                      pan_json,
                      src_json,
                      dst_json,
+                     pkt->secured ? "true" : "false",
                      (unsigned)pkt->mpdu_len,
                      (int)pkt->rssi_dbm);
     return (n > 0 && (size_t)n < cap) ? n : -1;
@@ -2367,7 +2368,10 @@ static int selftest(void) {
                    "{\"kind\":\"zigbee\",\"ts_us\":987654,\"ch\":15,\"mhz\":2425,"
                    "\"type\":1,\"seq\":42,\"dst_pan\":4660,"
                    "\"src_addr\":\"aabb\",\"dst_addr\":\"0001020304050607\","
-                   "\"len\":25,\"rssi_dbm\":-71}") != 0) return 43;
+                   "\"secured\":false,\"len\":25,\"rssi_dbm\":-71}") != 0) return 43;
+        zpkt.secured = 1u;
+        if (format_zigbee_event_json(&zpkt, jbuf, sizeof(jbuf)) <= 0 ||
+            strstr(jbuf, "\"secured\":true,") == NULL) return 53;
 
         zpkt.has_dst_pan = 0u;
         zpkt.src_addr_mode = WC_ZIGBEE_ADDR_NONE;

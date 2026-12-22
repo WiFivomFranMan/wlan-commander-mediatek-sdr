@@ -176,6 +176,7 @@ Emitted on `--mux-stdout` during active sideband sessions (`--csi`, `--ble-demod
 {"kind":"ble","ts_us":123456,"ch":37,"mhz":2402,"pdu":0,"addr":"02:11:22:33:44:55","random":true,"rssi_dbm":-62,"name":"Beacon","mfg_id":76}
 ```
 - A name from the air is made valid UTF-8: a byte that is not becomes U+FFFD.
+- `zigbee` events carry `"secured"`: the Security Enabled bit of the frame control field.
 - Empty payloads, non-JSON-object payloads, or payloads containing `\r` / `\n` MUST be refused.
 
 ---

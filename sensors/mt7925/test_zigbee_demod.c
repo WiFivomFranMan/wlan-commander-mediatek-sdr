@@ -471,11 +471,12 @@ static void test_awgn_cfo_and_max_len_frame(void) {
     assert(mlen == 125u); /* + 2 FCS = 127 bytes max MPDU */
 
     uint8_t ack_body[3] = { 0x02u, 0x00u, 0x42u };
+    uint8_t sec_body[3] = { 0x0Au, 0x00u, 0x42u }; /* the same with the Security Enabled bit */
 
     /* +/-40 kHz CFO across channels + rotated phases + AWGN */
     modulate_zigbee_packet(re, im, n_samp, rate, 2405.0 - center, +40000.0, 1.57, max_body, mlen, 200.0, 1.0f, -1, 0);
     modulate_zigbee_packet(re, im, n_samp, rate, 2450.0 - center, -40000.0, -1.57, ack_body, 3u, 300.0, 1.0f, -1, 0);
-    modulate_zigbee_packet(re, im, n_samp, rate, 2480.0 - center, +40000.0, 3.14, ack_body, 3u, 400.0, 1.0f, -1, 0);
+    modulate_zigbee_packet(re, im, n_samp, rate, 2480.0 - center, +40000.0, 3.14, sec_body, 3u, 400.0, 1.0f, -1, 0);
 
     /* Wideband AWGN across 80 MHz: sigma = 1.6 -> noise pwr 5.12 across 80 MHz -> ~0.128 in 2 MHz -> ~9 dB SNR */
     add_awgn(re, im, n_samp, 1.6f);
@@ -489,6 +490,7 @@ static void test_awgn_cfo_and_max_len_frame(void) {
     assert(log.pkts[1].channel == 20u && log.pkts[1].frame_type == WC_ZIGBEE_FTYPE_ACK && log.pkts[1].seq_num == 0x42u);
     assert(log.pkts[1].has_dst_pan == 0u && log.pkts[1].has_src_pan == 0u);
     assert(log.pkts[2].channel == 26u && log.pkts[2].seq_num == 0x42u);
+    assert(log.pkts[1].secured == 0u && log.pkts[2].secured == 1u && log.pkts[2].frame_type == WC_ZIGBEE_FTYPE_ACK);
 
     wc_zigbee_destroy(ctx);
     free(re);

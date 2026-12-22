@@ -374,6 +374,7 @@ static uint8_t decode_symbol(const wc_zigbee_ctx_t *ctx, size_t sym_end_idx,
 
 static void parse_mac_header(wc_zigbee_pkt_t *pkt) {
     pkt->frame_type = 0u;
+    pkt->secured = 0u;
     pkt->seq_num = 0u;
     pkt->has_seq = 0u;
     pkt->has_dst_pan = 0u;
@@ -392,6 +393,7 @@ static void parse_mac_header(wc_zigbee_pkt_t *pkt) {
     uint16_t fc = (uint16_t)m[0] | ((uint16_t)m[1] << 8);
 
     pkt->frame_type = (uint8_t)(fc & 0x07u);
+    pkt->secured = (uint8_t)((fc >> 3) & 0x01u);
     uint8_t pan_comp = (uint8_t)((fc >> 6) & 0x01u);
     uint8_t seq_sup = (uint8_t)((fc >> 8) & 0x01u);
     uint8_t dst_mode = (uint8_t)((fc >> 10) & 0x03u);
