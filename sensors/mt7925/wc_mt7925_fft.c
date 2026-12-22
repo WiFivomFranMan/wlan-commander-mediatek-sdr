@@ -621,6 +621,11 @@ static void emit_pipe_mux_event(struct iq_pipe *p, const char *json, size_t json
     pthread_mutex_unlock(&p->stdout_mu);
 }
 
+/* Whether a window hears a signal half_mhz to each side of mhz. */
+static int window_reaches(uint16_t center_mhz, uint16_t rate_msps, double mhz, double half_mhz) {
+    return fabs(mhz - (double)center_mhz) + half_mhz <= (double)rate_msps / 2.0 + 1e-6;
+}
+
 struct demod_emit_ctx {
     struct iq_pipe *pipe;
     int *write_err;
@@ -1682,7 +1687,7 @@ static void plan_one_hop(struct hop_plan *hp, uint16_t mhz, int is_mt7927,
     if (mhz < 2500u) {
         /* 2.4 GHz: 20 Msps matches Ch 1/6/11 channelization (3-5.6x recall vs 40/80 Msps);
          * standalone --ble-demod uses 40 Msps across {2412, 2436, 2472};
-         * standalone --zigbee-demod uses 40 Msps across {2420, 2460}. */
+         * so does --zigbee-demod: {2420, 2460} left ch 18 and 26 on a window edge. */
         if (iq_demod) {
             rate = 20u;
         } else if ((ble_demod || zigbee_demod) && !span_explicit) {
@@ -1760,8 +1765,7 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
                                int ble_demod, int zigbee_demod, int is_mt7927, int want_mimo,
                                int span_explicit, uint16_t req_rate, uint16_t *out_hops, int max_out) {
     static const uint16_t k2g_20m[] = { 2412, 2437, 2462 };
-    static const uint16_t k2g_ble[] = { 2412, 2436, 2472 };
-    static const uint16_t k2g_zigbee[] = { 2420, 2460 };
+    static const uint16_t k2g_decode[] = { 2412, 2436, 2472 }; /* BLE 37..39 and 802.15.4 11..26 */
     static const uint16_t k5g_40m[] = { 5190, 5230, 5270, 5310, 5510, 5550, 5590, 5630, 5670, 5710, 5755, 5795, 5835 };
     static const uint16_t k5g_80m[] = { 5210, 5290, 5530, 5610, 5690, 5775 };
     static const uint16_t k6g_20m[] = {
@@ -1770,9 +1774,8 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
     static const uint16_t k6g_40m_80m[] = {
         5985, 6065, 6145, 6225, 6305, 6385, 6465, 6545, 6625, 6705, 6785, 6865, 6945, 7025, 7105
     };
-    int ble_2g_plan = (is_preset && ble_demod && !iq_demod && !span_explicit);
-    int zigbee_2g_plan = (is_preset && zigbee_demod && !ble_demod && !iq_demod && !span_explicit);
-    if (!is_preset || (!iq_demod && !ble_2g_plan && !zigbee_2g_plan)) {
+    int decode_2g_plan = (is_preset && (ble_demod || zigbee_demod) && !iq_demod && !span_explicit);
+    if (!is_preset || (!iq_demod && !decode_2g_plan)) {
         int n = (in_n > max_out) ? max_out : in_n;
         memcpy(out_hops, in_hops, (size_t)n * sizeof(uint16_t));
         return n;
@@ -1792,10 +1795,9 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
         uint16_t f = in_hops[i];
         if (f < 2500u) {
             if (!did_2g) {
-                const uint16_t *src = ble_2g_plan ? k2g_ble : (zigbee_2g_plan ? k2g_zigbee : k2g_20m);
-                size_t cnt = ble_2g_plan ? (sizeof(k2g_ble) / sizeof(k2g_ble[0]))
-                                         : (zigbee_2g_plan ? (sizeof(k2g_zigbee) / sizeof(k2g_zigbee[0]))
-                                                           : (sizeof(k2g_20m) / sizeof(k2g_20m[0])));
+                const uint16_t *src = decode_2g_plan ? k2g_decode : k2g_20m;
+                size_t cnt = decode_2g_plan ? (sizeof(k2g_decode) / sizeof(k2g_decode[0]))
+                                            : (sizeof(k2g_20m) / sizeof(k2g_20m[0]));
                 for (size_t k = 0; k < cnt && out_n < max_out; k++)
                     out_hops[out_n++] = src[k];
                 did_2g = 1;
@@ -2307,12 +2309,16 @@ static int selftest(void) {
         }
 
         int n_zb = build_adaptive_hops(sweep_in, 1, 1, 0, 0, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
-        if (n_zb != 2 || plan_out[0] != 2420u || plan_out[1] != 2460u) return 35;
-        for (int i = 0; i < 2; i++) {
+        if (n_zb != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 35;
+        uint32_t heard = 0u;
+        for (int i = 0; i < 3; i++) {
             struct hop_plan hp;
             plan_one_hop(&hp, plan_out[i], 1, 0, 0, 0, 1, 0, 40u, 110, 6.0f);
             if (hp.rate_msps != 40u) return 36;
+            for (unsigned ch = 11u; ch <= 26u; ch++)
+                if (window_reaches(plan_out[i], hp.rate_msps, 2405.0 + 5.0 * (ch - 11u), 1.5)) heard |= 1u << ch;
         }
+        if (heard != 0x07FFF800u) return 54; /* every channel, 11..26 */
 
         int n_both = build_adaptive_hops(sweep_in, 1, 1, 0, 1, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
         if (n_both != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 37;
