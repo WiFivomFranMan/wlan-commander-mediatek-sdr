@@ -62,7 +62,7 @@ The gain stays at whatever value it had. In 5 GHz captures that was sometimes a 
 signals then clipped up to 545,000 samples a second. The driver does not use these bits. A usable gain
 hold still needs a way to choose the value, so `supports_gain_hold` stays `false`.
 
-## MT7925: not measured
+## MT7925
 
-The same behaviour is likely. No MT7925 was available to find or confirm its registers, so its capture
-path is unchanged.
+Measured later the same day: the same behaviour, handled the same way
+([MT7925 receiver fixes](mt7925-receiver-fixes-2026-12-22.md)).

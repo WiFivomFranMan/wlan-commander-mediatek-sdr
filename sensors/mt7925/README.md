@@ -9,9 +9,9 @@ Linux sensor-side helpers for PCIe MediaTek MT7925 (`14c3:7925`, `160 MHz`) and 
   - Reports the true kernel-exposed hardware sample rate from `/sys/kernel/debug/wc_mt7925_sdr/rate_msps` (never inflating `rate_msps` to an unproven CLI `--span` label).
   - Supports fast multi-hop 2.4 / 5 / 6 GHz wideband sweeping (`--sweep 2g | 5g | 6g | 5g6g | tri` or `--hops f1,f2,...`) via direct in-kernel RF SPI (`/sys/kernel/debug/wc_mt7925_sdr/freq` with VCO PLL lock verification on `0xca4`; fallback to `--iface` / `iw` when `freq` is absent).
   - Removes per-frame IQ DC mean before FFT and linearly interpolates the 7-bin center DC/LO skirt (`509..515`) anchored on the medians of `505..508` and `516..519`.
-  - Applies band-appropriate dBm estimated calibration offsets (`-88.3 dB` for 2.4 GHz, `-94.5..-97.8 dB` across 5/6 GHz; override with `--cal-db` or `--raw-db`).
-- `wc_mt7925_scan.c` — Fast BSSID scan of every 5 and 6 GHz channel from raw IQ. See "Fast BSSID scan" below.
-- `wc-mt7925-mode` — Zero-reboot mode switcher (`status | sdr | wifi7`) supporting MT7925 (`20|40|80|160 MHz`) and MT7927 (`20|40|80|160|320 MHz`), reporting JSON capability status (`wideband_160mhz_sdr`, `wideband_320mhz_sdr`, `chip`, `mode`, `phy`), and on the MT7927 the `signals` block of `spec/wc-mux.md` section 4. Reports `wideband_320mhz_sdr: true` on MT7927 (hardware-proven 320 Msps 6 GHz complex 14-bit IQ via `UNI_CMD 0x30` `bw=4`, `NFFT=2048` at 156.25 kHz RBW) and `false` on MT7925.
+  - Applies band-appropriate dBm estimated calibration offsets (`spec/calibration.json`; override with `--cal-db` or `--raw-db`).
+- `wc_mt7925_scan.c` — Fast BSSID scan of every 2.4, 5 and 6 GHz channel from raw IQ. See "Fast BSSID scan" below.
+- `wc-mt7925-mode` — Zero-reboot mode switcher (`status | sdr | wifi7`) supporting MT7925 (`20|40|80|160 MHz`) and MT7927 (`20|40|80|160|320 MHz`), reporting JSON capability status (`wideband_160mhz_sdr`, `wideband_320mhz_sdr`, `chip`, `mode`, `phy`), and the `signals` block of `spec/wc-mux.md` section 4. Reports `wideband_320mhz_sdr: true` on MT7927 (hardware-proven 320 Msps 6 GHz complex 14-bit IQ via `UNI_CMD 0x30` `bw=4`, `NFFT=2048` at 156.25 kHz RBW) and `false` on MT7925.
 
 ## Fast BSSID scan
 
@@ -19,6 +19,7 @@ Linux sensor-side helpers for PCIe MediaTek MT7925 (`14c3:7925`, `160 MHz`) and 
 sudo wc-mt7925-mode sdr
 sudo wc-mt7925-scan              # one JSON object: timing, then each BSSID with its channel and level
 sudo wc-mt7925-scan --passes 2   # twice the time, finds more of the weak networks
+sudo wc-mt7925-scan --bands 2    # 2.4 GHz only; also 5, 6 or any mix
 ```
 
 The output contains BSSIDs: keep it private.
@@ -26,18 +27,24 @@ The output contains BSSIDs: keep it private.
 | | MT7927 | MT7925 |
 |---|---|---|
 | Block | 160 MHz at 160 Msps | 80 MHz at 80 Msps |
-| Blocks for all 87 channels | 12 | 22 |
-| Time | 1.57 s measured | about 2.7 s calculated, **not tested on hardware** |
+| Blocks for the 87 channels of 5 and 6 GHz | 12 | 22 |
+| Block for channels 1-13 of 2.4 GHz | 1, 80 MHz at 80 Msps | 1, 80 MHz at 80 Msps |
+| Time, all bands | 2.0 s | 3.3 s |
+| Time, 5 and 6 GHz | 1.57 s | not measured alone |
 
 A normal passive scan of 84 of these channels took 25.5 s on the same MT7927. At -85 dBm or stronger
 it found 98.6% of the networks and the fast scan 97.6%; below that the passive scan is much better
-([measurement](../../evidence/mt7927-fast-bssid-scan-2026-12-22.md)). 2.4 GHz is not covered.
+([measurement](../../evidence/mt7927-fast-bssid-scan-2026-12-22.md)). On 2.4 GHz the MT7927 finds as many networks as a passive
+scan. The MT7925 finds about three quarters there and nine tenths on 5 GHz in one pass
+([measurement](../../evidence/mt7925-receiver-fixes-2026-12-22.md)).
+
+On the MT7927 enter SDR mode with the default tune. Entered on a 2.4 GHz channel it receives nothing on 5 and 6 GHz.
 
 What it needs and what it does to the host:
 
 - MT7927 needs a PCIe Gen3 slot. Some boards start the slot at Gen2; that is too slow.
 - Three recordings of 71 MB are held in memory while it runs (`--buffers`), and freed when it exits.
-- On the MT7927 the driver switches off the receiver's own blanking, which zeroes about 1.3 us of samples at
+- The driver switches off the receiver's own blanking, which zeroes about 1.3 us of samples at
   gain changes and packet detections, and restores it when SDR mode ends
   ([measurements](../../evidence/mt7927-receive-blanking-2026-12-22.md)).
 - The driver records with interrupts and preemption off on one core, for 108 ms at a time. The tool
@@ -99,8 +106,9 @@ Type 3 (Stats):   16B reserved | bytes_per_sec (u32)
 # Stream fast 10-hop 5+6 GHz (1600 MHz span) 160 MHz wideband sweeps (~5.3 sweeps/sec)
 /usr/local/bin/wc-mt7925-fft --mux-stdout --sweep 5g6g --span 160 --duration 0
 
-# Decode Bluetooth LE advertising and IEEE 802.15.4 beside the spectrum, one JSON line per packet
-/usr/local/bin/wc-mt7925-fft --ble-demod --zigbee-demod --centers 2412,2436,2472 --span 40 --events-json events.ndjson --duration 60 > /dev/null
+# Decode Bluetooth LE advertising and IEEE 802.15.4 beside the spectrum, one JSON line per packet.
+# This one window holds every channel of both; --csi can be added.
+/usr/local/bin/wc-mt7925-fft --ble-demod --zigbee-demod --center 2442 --span 80 --events-json events.ndjson --duration 60 > /dev/null
 
 # Switch cleanly back to stock Wi-Fi 7 monitor mode (zero reboot)
 /usr/local/bin/wc-mt7925-mode wifi7

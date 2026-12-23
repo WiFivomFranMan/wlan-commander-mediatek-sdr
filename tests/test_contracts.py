@@ -158,23 +158,24 @@ def check_capabilities_and_calibration() -> None:
 
 def check_mode_status_signals() -> None:
     script = ROOT / "sensors/mt7925/wc-mt7925-mode"
-    block = re.search(r"^ *signals='(,\"signals\":.*)'$", script.read_text(), re.MULTILINE)
-    assert block, "wc-mt7925-mode status has no signals block"
-    signals = json.loads('{"chip":"mt7927"' + block.group(1) + "}")["signals"]
-    assert signals["version"] == 1
-    items = {i["kind"]: i for i in signals["items"]}
-    assert set(items) == {"ble_adv", "ieee802154", "csi"} and len(items) == len(signals["items"])
-    assert items["ble_adv"]["channels"] == [37, 38, 39]
-    assert items["ieee802154"]["channels"] == list(range(11, 27))
-    for kind, item in items.items():
-        assert item["level"] == "estimated", f"{kind}: levels are estimates until calibrated"
-        assert set(item["with"]) == ({"spectrum"} | set(items)) - {kind}, f"{kind}: pairing must hold both ways"
-        assert 1 <= item.get("listen_percent", 1) <= 100
-        assert -128 <= item.get("weakest_dbm", -1) < 0
+    blocks = re.findall(r"^ *signals='(,\"signals\":.*)'$", script.read_text(), re.MULTILINE)
+    assert len(blocks) == 2, "wc-mt7925-mode status needs one signals block for each chip"
+    for block in blocks:
+        signals = json.loads('{"chip":"any"' + block + "}")["signals"]
+        assert signals["version"] == 1
+        items = {i["kind"]: i for i in signals["items"]}
+        assert set(items) == {"ble_adv", "ieee802154", "csi"} and len(items) == len(signals["items"])
+        assert items["ble_adv"]["channels"] == [37, 38, 39]
+        assert items["ieee802154"]["channels"] == list(range(11, 27))
+        for kind, item in items.items():
+            assert item["level"] == "estimated", f"{kind}: levels are estimates until calibrated"
+            assert set(item["with"]) == ({"spectrum"} | set(items)) - {kind}, f"{kind}: pairing must hold both ways"
+            assert 1 <= item.get("listen_percent", 1) <= 100
+            assert -128 <= item.get("weakest_dbm", -1) < 0
 
     # The whole line must stay one JSON object. Without a card there is nothing to report.
     status = json.loads(subprocess.check_output(["bash", str(script), "status"], text=True))
-    if status["chip"] != "mt7927":
+    if not status["wideband_160mhz_sdr"]:
         assert "signals" not in status
     print("OK  mode status signals block")
 

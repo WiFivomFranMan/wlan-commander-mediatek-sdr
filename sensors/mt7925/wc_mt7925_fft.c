@@ -662,7 +662,7 @@ static int format_coverage_json(const struct listen_win *w, int n_win, double sp
     for (int i = 0; i < 16; i++) zb[i] = 2405.0 + 5.0 * i;
     for (int i = 0; i < n_win; i++) centers[i] = w[i].mhz;
     const struct { const char *kind; unsigned pct; } items[3] = {
-        { "ble_adv", ble ? least_heard_percent(w, n_win, span_s, kBle, 3, 1.0) : 0u },
+        { "ble_adv", ble ? least_heard_percent(w, n_win, span_s, kBle, 3, 0.0) : 0u },
         { "ieee802154", zigbee ? least_heard_percent(w, n_win, span_s, zb, 16, 1.5) : 0u },
         { "csi", csi ? least_heard_percent(w, n_win, span_s, centers, n_win, 0.0) : 0u },
     };
@@ -1223,8 +1223,8 @@ static void pin_worker_cpus(void) {
     if (ncpu >= 4) {
         cpu_set_t set;
         CPU_ZERO(&set);
-        /* Keep worker on CPU 1 so CPU 0 (IRQs) and CPU ncpu-1 (DMA reader) stay free. */
-        CPU_SET(1, &set);
+        /* The last CPUs are the fast ones on boards that mix two kinds; the very last one is the DMA reader's. */
+        CPU_SET((int)(ncpu - 2), &set);
         pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
     } else if (ncpu >= 2) {
         cpu_set_t set;
@@ -1718,6 +1718,11 @@ static void *iq_scan_worker(void *arg) {
     return NULL;
 }
 
+/* 80 MHz around this holds BLE advertising channels 37..39 (2402, 2426, 2480) and 802.15.4 channels 11..26,
+ * and it lies on the 5 MHz grid the CSI decoder needs. BLE channel 37 is on the edge: the half that lies
+ * outside folds to the other side and is folded back when the channel is mixed down. */
+#define WC_2G_ALL_MHZ 2442u
+
 struct hop_plan {
     uint16_t mhz;
     uint16_t rate_msps;
@@ -1740,21 +1745,19 @@ static void plan_one_hop(struct hop_plan *hp, uint16_t mhz, int is_mt7927,
 
     if (mhz < 2500u) {
         /* 2.4 GHz: 20 Msps matches Ch 1/6/11 channelization (3-5.6x recall vs 40/80 Msps);
-         * standalone --ble-demod uses 40 Msps across {2412, 2436, 2472};
-         * so does --zigbee-demod: {2420, 2460} left ch 18 and 26 on a window edge. */
+         * --ble-demod and --zigbee-demod use one 80 Msps window that holds every channel of both. */
         if (iq_demod) {
             rate = 20u;
         } else if ((ble_demod || zigbee_demod) && !span_explicit) {
-            rate = 40u;
+            rate = 80u;
         } else if (!span_explicit) {
             rate = 20u;
         } else {
-            /* At 80 Msps on Band 0 the MT7927 drops about one block in five, so no packet arrives whole. */
-            int whole_packets = is_mt7927 && (ble_demod || zigbee_demod);
-            uint16_t max_2g = (hmimo || whole_packets) ? 40u : 80u;
-            rate = (req_rate > max_2g) ? max_2g : req_rate;
+            rate = (req_rate > 80u) ? 80u : req_rate;
         }
-        if (is_mt7927) hmimo = 0u; /* Band 0 2-chain tap only populates Path 0; avoid 2x zero padding */
+        /* There is one receive path on 2.4 GHz: the MT7927 leaves the second one empty and the MT7925
+         * hands out alternate samples of the first as two. */
+        hmimo = 0u;
     } else if (!span_explicit) {
         if (want_mimo) {
             rate = 40u; /* Gapless 640 MB/s 2x2 MRC on MT7927/MT7925E (0/200 overruns) */
@@ -1821,7 +1824,7 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
                                int ble_demod, int zigbee_demod, int is_mt7927, int want_mimo,
                                int span_explicit, uint16_t req_rate, uint16_t *out_hops, int max_out) {
     static const uint16_t k2g_20m[] = { 2412, 2437, 2462 };
-    static const uint16_t k2g_decode[] = { 2412, 2436, 2472 }; /* BLE 37..39 and 802.15.4 11..26 */
+    static const uint16_t k2g_decode[] = { WC_2G_ALL_MHZ };
     static const uint16_t k5g_40m[] = { 5190, 5230, 5270, 5310, 5510, 5550, 5590, 5630, 5670, 5710, 5755, 5795, 5835 };
     static const uint16_t k5g_80m[] = { 5210, 5290, 5530, 5610, 5690, 5775 };
     static const uint16_t k6g_20m[] = {
@@ -1834,6 +1837,11 @@ static int build_adaptive_hops(const uint16_t *in_hops, int in_n, int is_preset,
     if (!is_preset || (!iq_demod && !decode_2g_plan)) {
         int n = (in_n > max_out) ? max_out : in_n;
         memcpy(out_hops, in_hops, (size_t)n * sizeof(uint16_t));
+        /* A window as wide as the band only needs to be centred on it to reach the outermost channels. */
+        for (int i = 0; i < n; i++)
+            if (span_explicit && req_rate >= 80u && (ble_demod || zigbee_demod) &&
+                out_hops[i] >= WC_2G_ALL_MHZ - 10u && out_hops[i] <= WC_2G_ALL_MHZ + 10u)
+                out_hops[i] = WC_2G_ALL_MHZ;
         return n;
     }
 
@@ -2376,33 +2384,31 @@ static int selftest(void) {
     {
         uint16_t sweep_in[1] = { 2442u };
         uint16_t plan_out[MAX_HOPS] = {0};
-        int n_ble = build_adaptive_hops(sweep_in, 1, 1, 0, 1, 0, 1, 0, 0, 40u, plan_out, MAX_HOPS);
-        if (n_ble != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 27;
-        for (int i = 0; i < 3; i++) {
-            struct hop_plan hp;
-            plan_one_hop(&hp, plan_out[i], 1, 0, 0, 1, 0, 0, 40u, 110, 6.0f);
-            if (hp.rate_msps != 40u) return 28;
+        for (int which = 1; which <= 3; which++) { /* BLE, 802.15.4, both */
+            const int ble = which & 1, zb = which >> 1;
+            for (int mt7927 = 0; mt7927 <= 1; mt7927++) {
+                struct hop_plan hp;
+                if (build_adaptive_hops(sweep_in, 1, 1, 0, ble, zb, mt7927, 0, 0, 40u, plan_out, MAX_HOPS) != 1 ||
+                    plan_out[0] != WC_2G_ALL_MHZ) return 27;
+                plan_one_hop(&hp, plan_out[0], mt7927, 1, 0, ble, zb, 0, 40u, 110, 6.0f);
+                if (hp.rate_msps != 80u || hp.mimo != 0u) return 28;
+            }
         }
+        for (int ch = 0; ch < 16; ch++)
+            if (!window_reaches(WC_2G_ALL_MHZ, 80u, 2405.0 + 5.0 * ch, 1.5)) return 35;
+        const double kBleAdv[3] = { 2402.0, 2426.0, 2480.0 };
+        for (int i = 0; i < 3; i++)
+            if (!window_reaches(WC_2G_ALL_MHZ, 80u, kBleAdv[i], 0.0)) return 36;
 
-        int n_zb = build_adaptive_hops(sweep_in, 1, 1, 0, 0, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
-        if (n_zb != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 35;
-        uint32_t heard = 0u;
-        for (int i = 0; i < 3; i++) {
-            struct hop_plan hp;
-            plan_one_hop(&hp, plan_out[i], 1, 0, 0, 0, 1, 0, 40u, 110, 6.0f);
-            if (hp.rate_msps != 40u) return 36;
-            for (unsigned ch = 11u; ch <= 26u; ch++)
-                if (window_reaches(plan_out[i], hp.rate_msps, 2405.0 + 5.0 * (ch - 11u), 1.5)) heard |= 1u << ch;
-        }
-        if (heard != 0x07FFF800u) return 54; /* every channel, 11..26 */
+        /* A band-wide window asked for by frequency is centred too; others stay where they were put. */
+        const uint16_t asked[3] = { 2437u, 2412u, 5210u };
+        if (build_adaptive_hops(asked, 3, 0, 0, 1, 0, 1, 0, 1, 160u, plan_out, MAX_HOPS) != 3 ||
+            plan_out[0] != WC_2G_ALL_MHZ || plan_out[1] != 2412u || plan_out[2] != 5210u) return 37;
+        if (build_adaptive_hops(asked, 1, 0, 0, 1, 1, 1, 0, 1, 40u, plan_out, MAX_HOPS) != 1 || plan_out[0] != 2437u) return 54;
+        if (build_adaptive_hops(asked, 1, 0, 0, 0, 0, 1, 0, 1, 80u, plan_out, MAX_HOPS) != 1 || plan_out[0] != 2437u) return 61;
         struct hop_plan wide;
-        plan_one_hop(&wide, 2437u, 1, 0, 0, 1, 0, 1, 80u, 110, 6.0f);
-        if (wide.rate_msps != 40u) return 61; /* 80 Msps drops blocks on Band 0 */
-        plan_one_hop(&wide, 2437u, 1, 0, 0, 0, 0, 1, 80u, 110, 6.0f);
+        plan_one_hop(&wide, WC_2G_ALL_MHZ, 1, 0, 0, 1, 1, 1, 160u, 110, 6.0f);
         if (wide.rate_msps != 80u) return 62;
-
-        int n_both = build_adaptive_hops(sweep_in, 1, 1, 0, 1, 1, 1, 0, 0, 40u, plan_out, MAX_HOPS);
-        if (n_both != 3 || plan_out[0] != 2412u || plan_out[1] != 2436u || plan_out[2] != 2472u) return 37;
     }
 
     /* Verify NDJSON event formatting helpers and JSON string escaping */
@@ -2678,18 +2684,13 @@ static float interp_cal_table(const struct cal_entry *tbl, int n, uint16_t mhz) 
  * four 6 GHz 320 MHz centers on MT7927). MT7927 lacks gain-hold so status
  * remains estimated in spec/calibration.json. */
 static float default_cal_db_rate(uint16_t mhz, uint16_t rate_msps) {
+    /* From the card's own signal levels for the same access points, the SDR path at full receive gain. */
     static const struct cal_entry kCalMt7925[] = {
-        { 2442, -88.3f },
-        { 5250, -94.5f },
-        { 5570, -96.5f },
-        { 5775, -95.8f },
-        { 6025, -96.8f },
-        { 6185, -96.0f },
-        { 6345, -97.0f },
-        { 6505, -96.2f },
-        { 6665, -96.8f },
-        { 6825, -97.8f },
-        { 6985, -97.5f },
+        { 2442, -107.5f },
+        { 5250, -116.3f },
+        { 5775, -116.3f },
+        { 6025, -115.3f },
+        { 6985, -115.3f },
     };
     static const struct cal_entry kCalMt7927[] = {
         { 2442, -107.5f },

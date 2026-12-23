@@ -47,6 +47,11 @@ void wc_ofdm_destroy(wc_ofdm_ctx_t *ctx);
  * (broadcast destination, source equal to BSSID): enough to know that the network is there. */
 void wc_ofdm_beacons_only(wc_ofdm_ctx_t *ctx, int on);
 
+/* The MT7927 fills only the first two words of every 16-byte line in 2.4 GHz. With this on,
+ * wc_ofdm_process_dense14() takes such a recording (40 or 80 Msps, 2.4 GHz) as it is: `n_samp`
+ * counts samples, `words` holds 2 * n_samp words. */
+void wc_ofdm_half_lines(wc_ofdm_ctx_t *ctx, int on);
+
 /* Demodulate a wideband float I/Q buffer (length n_samp at ctx->rate_msps).
  * center_mhz is the wideband LO center (e.g. 5250 for 5170..5330 MHz).
  * cal_db is the power calibration offset in dB (dBm = 10*log10(mean_iq_pwr) + cal_db).

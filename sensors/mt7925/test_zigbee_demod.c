@@ -252,6 +252,39 @@ static void test_crc16_and_annex_vectors(void) {
     printf("PASS: test_crc16_and_annex_vectors\n");
 }
 
+/* The window the FFT program uses holds all 16 channels. */
+static void test_80m_every_channel(void) {
+    const uint32_t rate = 80u;
+    const uint16_t center = 2442u;
+    const size_t n_samp = rate * 1700u;
+    const uint8_t pay[4] = { 1u, 2u, 3u, 4u };
+    for (unsigned ch = 11u; ch <= 26u; ch++) {
+        float *re = (float *)calloc(n_samp, sizeof(float));
+        float *im = (float *)calloc(n_samp, sizeof(float));
+        assert(re && im);
+        uint8_t body[32];
+        size_t blen = build_data_short(body, (uint8_t)ch, 0x1234u, 0x2000u, 0x3000u, pay, sizeof(pay));
+        for (int k = -1; k <= 1; k += 2) /* the largest carrier errors the standard allows */
+            modulate_zigbee_packet(re, im, n_samp, rate, 2405.0 + 5.0 * (ch - 11u) - center, k * 40e3, 0.4,
+                                   body, blen, k < 0 ? 60.0 : 900.0, 0.5f, -1, 0);
+        /* Without any noise a packet's faint skirts decode on other channels as well. */
+        uint32_t lfsr = 0xACE1u + ch;
+        for (size_t i = 0; i < 2u * n_samp; i++) {
+            lfsr = lfsr * 1664525u + 1013904223u;
+            (i < n_samp ? re : im)[i % n_samp] += 0.02f * ((float)(lfsr >> 16) / 32768.0f - 1.0f);
+        }
+        wc_zigbee_ctx_t *ctx = wc_zigbee_create(rate);
+        assert(ctx != NULL);
+        pkt_log_t log = {0};
+        size_t n = wc_zigbee_process_cf32(ctx, re, im, n_samp, 0ULL, center, -80.0f, collect_cb, &log);
+        assert(n == 2u && log.pkts[0].channel == ch && log.pkts[1].channel == ch);
+        wc_zigbee_destroy(ctx);
+        free(re);
+        free(im);
+    }
+    printf("PASS: test_80m_every_channel\n");
+}
+
 static void test_80m_5ch_simultaneous(void) {
     const uint32_t rate = 80u;
     const uint16_t center = 2442u;
@@ -557,6 +590,7 @@ static void test_crc_rejection_and_api_guards(void) {
 
 int main(void) {
     test_crc16_and_annex_vectors();
+    test_80m_every_channel();
     test_80m_5ch_simultaneous();
     test_20m_40m_160m_and_span_guard();
     test_dense14_invert_q_and_ext_addr();

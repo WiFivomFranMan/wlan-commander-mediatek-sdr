@@ -3,6 +3,7 @@
  * for wideband (20/40/80/160 Msps) 2.4 GHz IQ captures.
  */
 #include "wc_zigbee_demod.h"
+#include "wc_downconvert.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -12,10 +13,10 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define WC_ZIGBEE_CHUNK_S1   8192u
+#define WC_ZIGBEE_CHUNK_S1   512u
 #define WC_ZIGBEE_STAGE2_LEN 49u
 #define WC_ZIGBEE_STAGE3_LEN 17u
-#define WC_ZIGBEE_MAX_S1_LEN 201u /* 10 * 20 + 1 for 160 Msps -> 8 Msps */
+#define WC_ZIGBEE_MAX_S1_LEN 201u /* 8 * 20 + 1 taps are used for 160 Msps -> 8 Msps */
 #define WC_ZIGBEE_N_CHANNELS 16u  /* IEEE 802.15.4 ch 11..26 */
 
 /* IEEE 802.15.4-2015 Table 12-1 32-chip PN sequences:
@@ -39,7 +40,7 @@ struct wc_zigbee_ctx {
     /* Precomputed differential chip transition templates for symbols 0..7:
      * diff_t[m][k-1] = (-1)^(k-1) * (2*c_k - 1) * (2*c_{k-1} - 1), k = 1..31.
      * Symbols 8..15 invert odd chips, so their templates are -diff_t[m]. */
-    int8_t   diff_t[8][31];
+    float    diff_t[8][31];
 
     /* Scratch buffers grown on demand */
     float   *in_r;
@@ -62,6 +63,7 @@ struct wc_zigbee_ctx {
     float   *w_i;
     float   *w_mag;
     size_t   cap_s4;
+    size_t   w_odd;
 
     wc_zigbee_pkt_t *pkts;
     size_t           n_pkts;
@@ -149,7 +151,7 @@ static void init_diff_templates(wc_zigbee_ctx_t *ctx) {
             int c_cur = ((seq >> (31u - k)) & 1u) ? 1 : -1;
             int c_prev = ((seq >> (32u - k)) & 1u) ? 1 : -1;
             int alt = ((k - 1u) & 1u) ? -1 : 1;
-            ctx->diff_t[sym][k - 1u] = (int8_t)(alt * c_cur * c_prev);
+            ctx->diff_t[sym][k - 1u] = (float)(alt * c_cur * c_prev);
         }
     }
 }
@@ -171,9 +173,10 @@ wc_zigbee_ctx_t *wc_zigbee_create(uint32_t rate_msps) {
     } else {
         ctx->dec1 = rate_msps / 8u;
         ctx->dec2 = 2u;
-        ctx->n_taps1 = (size_t)ctx->dec1 * 10u + 1u;
-        /* Stage 1: rate_msps -> 8 Msps. Passband >= 1.4 MHz, stopband <= 3.4 MHz. */
-        design_kaiser_lpf(ctx->h1, ctx->n_taps1, 2.40 / (double)rate_msps, 6.5);
+        ctx->n_taps1 = (size_t)ctx->dec1 * 8u + 1u;
+        /* Stage 1: rate_msps -> 8 Msps. Passband 1.4 MHz, stopband 6.5 MHz: what is left between
+         * them folds outside the passband of stage 2. */
+        design_kaiser_lpf(ctx->h1, ctx->n_taps1, 4.0 / (double)rate_msps, 6.5);
         /* Stage 2: 8 Msps -> 4 Msps. Passband ~1.1 MHz, stopband ~1.5 MHz. */
         design_kaiser_lpf(ctx->h2, WC_ZIGBEE_STAGE2_LEN, 1.30 / 8.0, 6.5);
     }
@@ -224,135 +227,26 @@ uint16_t wc_zigbee_crc16(const uint8_t *data, size_t len) {
 
 static void downconvert_to_4m(wc_zigbee_ctx_t *ctx,
                               const float *re, const float *im, size_t n_samp,
-                              double df_mhz, size_t n_s1, size_t n4) {
-    const size_t dec1 = (size_t)ctx->dec1;
-    const size_t n_taps1 = ctx->n_taps1;
-    const size_t half1 = (n_taps1 - 1u) / 2u;
-    const double dphi_nco = -2.0 * M_PI * (df_mhz / (double)ctx->rate_msps);
-    const float dc = (float)cos(dphi_nco);
-    const float ds = (float)sin(dphi_nco);
+                              int df_mhz, size_t n_s1, size_t n4) {
+    const int one_stage = ctx->dec2 == 1u;
 
-    float *s1_out_r = (ctx->dec2 == 1u) ? ctx->s4_r : ctx->s8_r;
-    float *s1_out_i = (ctx->dec2 == 1u) ? ctx->s4_i : ctx->s8_i;
+    /* Stage 1: shift to DC, decimate to 8 Msps (or 4). Stage 2: 49 taps, to 4 Msps. Stage 3: 17-tap channel filter. */
+    wc_shift_decimate(re, im, n_samp, df_mhz, ctx->rate_msps, ctx->h1, ctx->n_taps1, ctx->dec1, WC_ZIGBEE_CHUNK_S1,
+                      ctx->mix_r, ctx->mix_i, one_stage ? ctx->s4_r : ctx->s8_r, one_stage ? ctx->s4_i : ctx->s8_i, n_s1);
+    if (!one_stage) wc_fir_decimate(ctx->h2, WC_ZIGBEE_STAGE2_LEN, 2u, ctx->s8_r, ctx->s8_i, n_s1, ctx->s4_r, ctx->s4_i, n4);
+    wc_fir_decimate(ctx->h3, WC_ZIGBEE_STAGE3_LEN, 1u, ctx->s4_r, ctx->s4_i, n4, ctx->bb_r, ctx->bb_i, n4);
+}
 
-    /* Stage 1: Frequency-shift to DC and decimate in L2-friendly chunks */
-    for (size_t k1_start = 0; k1_start < n_s1; k1_start += WC_ZIGBEE_CHUNK_S1) {
-        size_t n_chunk = n_s1 - k1_start;
-        if (n_chunk > WC_ZIGBEE_CHUNK_S1) n_chunk = WC_ZIGBEE_CHUNK_S1;
-
-        long long win_start = (long long)(k1_start * dec1) - (long long)half1;
-        long long win_end = (long long)((k1_start + n_chunk - 1u) * dec1) + (long long)half1;
-        size_t win_len = (size_t)(win_end - win_start + 1);
-
-        float c = 1.0f, s = 0.0f;
-        int nco_valid = 0;
-        for (size_t w = 0; w < win_len; w++) {
-            long long m = win_start + (long long)w;
-            if (m < 0 || (size_t)m >= n_samp) {
-                ctx->mix_r[w] = 0.0f;
-                ctx->mix_i[w] = 0.0f;
-                nco_valid = 0;
-                continue;
-            }
-            if (!nco_valid || ((w & 255u) == 0u)) {
-                double ang = dphi_nco * (double)m;
-                c = (float)cos(ang);
-                s = (float)sin(ang);
-                nco_valid = 1;
-            } else {
-                float nc = c * dc - s * ds;
-                float ns = s * dc + c * ds;
-                c = nc;
-                s = ns;
-            }
-            float xr = re[m];
-            float xi = im[m];
-            ctx->mix_r[w] = xr * c - xi * s;
-            ctx->mix_i[w] = xr * s + xi * c;
-        }
-
-        for (size_t k1 = 0; k1 < n_chunk; k1++) {
-            size_t center = k1 * dec1 + half1;
-            const float *pr = &ctx->mix_r[center - half1];
-            const float *pi = &ctx->mix_i[center - half1];
-            float ar = ctx->h1[half1] * pr[half1];
-            float ai = ctx->h1[half1] * pi[half1];
-            for (size_t t = 0; t < half1; t++) {
-                float h = ctx->h1[t];
-                size_t j = n_taps1 - 1u - t;
-                ar += h * (pr[t] + pr[j]);
-                ai += h * (pi[t] + pi[j]);
-            }
-            s1_out_r[k1_start + k1] = ar;
-            s1_out_i[k1_start + k1] = ai;
-        }
-    }
-
-    /* Stage 2: 49-tap FIR + decimate by 2 (8 Msps -> 4 Msps) when dec2 == 2 */
-    if (ctx->dec2 == 2u) {
-        const size_t half2 = (WC_ZIGBEE_STAGE2_LEN - 1u) / 2u;
-        for (size_t k2 = 0; k2 < n4; k2++) {
-            long long center = (long long)(k2 * 2u);
-            float ar = ctx->h2[half2] * ctx->s8_r[center];
-            float ai = ctx->h2[half2] * ctx->s8_i[center];
-            for (size_t t = 0; t < half2; t++) {
-                long long d = (long long)(half2 - t);
-                long long i_lo = center - d;
-                long long i_hi = center + d;
-                float sr = ((i_lo >= 0) ? ctx->s8_r[i_lo] : 0.0f) +
-                           (((size_t)i_hi < n_s1) ? ctx->s8_r[i_hi] : 0.0f);
-                float si = ((i_lo >= 0) ? ctx->s8_i[i_lo] : 0.0f) +
-                           (((size_t)i_hi < n_s1) ? ctx->s8_i[i_hi] : 0.0f);
-                float h = ctx->h2[t];
-                ar += h * sr;
-                ai += h * si;
-            }
-            ctx->s4_r[k2] = ar;
-            ctx->s4_i[k2] = ai;
-        }
-    }
-
-    /* Stage 3: 17-tap baseband channel filter at 4 Msps */
-    const size_t half3 = (WC_ZIGBEE_STAGE3_LEN - 1u) / 2u;
-    for (size_t k3 = 0; k3 < n4; k3++) {
-        long long center = (long long)k3;
-        float ar = ctx->h3[half3] * ctx->s4_r[k3];
-        float ai = ctx->h3[half3] * ctx->s4_i[k3];
-        for (size_t t = 0; t < half3; t++) {
-            long long d = (long long)(half3 - t);
-            long long i_lo = center - d;
-            long long i_hi = center + d;
-            float sr = ((i_lo >= 0) ? ctx->s4_r[i_lo] : 0.0f) +
-                       (((size_t)i_hi < n4) ? ctx->s4_r[i_hi] : 0.0f);
-            float si = ((i_lo >= 0) ? ctx->s4_i[i_lo] : 0.0f) +
-                       (((size_t)i_hi < n4) ? ctx->s4_i[i_hi] : 0.0f);
-            float h = ctx->h3[t];
-            ar += h * sr;
-            ai += h * si;
-        }
-        ctx->bb_r[k3] = ar;
-        ctx->bb_i[k3] = ai;
-    }
+/* w_r / w_i hold the even samples first and the odd ones from w_odd on, so that the 31 chips of a
+ * symbol, two samples apart, lie side by side. */
+static inline size_t w_at(const wc_zigbee_ctx_t *ctx, size_t n) {
+    return (n >> 1) + ((n & 1u) ? ctx->w_odd : 0u);
 }
 
 static inline void corr_symbol(const wc_zigbee_ctx_t *ctx, size_t sym_end_idx,
                                size_t sym, float *out_r, float *out_i) {
-    const int8_t *t = ctx->diff_t[sym];
-    const float *wr = ctx->w_r;
-    const float *wi = ctx->w_i;
-    float ar = 0.0f, ai = 0.0f;
-    for (size_t k = 0; k < 31u; k++) {
-        size_t p = sym_end_idx - 2u * (30u - k);
-        if (t[k] > 0) {
-            ar += wr[p];
-            ai += wi[p];
-        } else {
-            ar -= wr[p];
-            ai -= wi[p];
-        }
-    }
-    *out_r = ar;
-    *out_i = ai;
+    size_t first = w_at(ctx, sym_end_idx) - 30u;
+    wc_fir2(ctx->diff_t[sym], ctx->w_r + first, ctx->w_i + first, 31u, out_r, out_i);
 }
 
 static uint8_t decode_symbol(const wc_zigbee_ctx_t *ctx, size_t sym_end_idx,
@@ -491,19 +385,20 @@ static size_t demod_zigbee_channel(wc_zigbee_ctx_t *ctx,
     }
     if (ensure_s4_buffers(ctx, n4) < 0) return 0u;
 
-    double df_mhz = (double)ch_mhz - (double)center_mhz;
+    int df_mhz = (int)ch_mhz - (int)center_mhz;
     downconvert_to_4m(ctx, re, im, n_samp, df_mhz, n_s1, n4);
 
     /* Differential 1-chip product at 4 Msps (2 samples = 1 chip Tc):
      * w[n] = -j * bb[n] * conj(bb[n - 2]). */
-    ctx->w_r[0] = ctx->w_r[1] = 0.0f;
-    ctx->w_i[0] = ctx->w_i[1] = 0.0f;
+    ctx->w_odd = (n4 + 1u) / 2u;
+    ctx->w_r[0] = ctx->w_r[ctx->w_odd] = 0.0f;
+    ctx->w_i[0] = ctx->w_i[ctx->w_odd] = 0.0f;
     ctx->w_mag[0] = ctx->w_mag[1] = 0.0f;
     for (size_t n = 2u; n < n4; n++) {
         float dr = ctx->bb_r[n] * ctx->bb_r[n - 2u] + ctx->bb_i[n] * ctx->bb_i[n - 2u];
         float di = ctx->bb_i[n] * ctx->bb_r[n - 2u] - ctx->bb_r[n] * ctx->bb_i[n - 2u];
-        ctx->w_r[n] = di;
-        ctx->w_i[n] = -dr;
+        ctx->w_r[w_at(ctx, n)] = di;
+        ctx->w_i[w_at(ctx, n)] = -dr;
         ctx->w_mag[n] = sqrtf(dr * dr + di * di);
     }
 

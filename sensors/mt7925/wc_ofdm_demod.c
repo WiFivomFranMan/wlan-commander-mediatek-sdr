@@ -263,6 +263,7 @@ struct wc_ofdm_ctx {
     uint32_t rate_msps;
     uint32_t n_ch; /* M = rate_msps / 20 */
     int beacons_only;
+    int half_lines;
     float pfb_h[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
     float shift_r[4 * MAX_CHANNELS];
     float shift_i[4 * MAX_CHANNELS];
@@ -297,6 +298,9 @@ struct wc_ofdm_ctx {
     /* Streaming channelizer: one chunk by branch, and each channel's demodulator window */
     float *chunk;
     float *window;
+    uint32_t n_chunk, n_window;   /* rows and windows allocated */
+    float *dsss_win[4 * 4];       /* 2.4 GHz only: grown to the longest frame seen */
+    size_t dsss_cap[4 * 4];
 
     /* Viterbi traceback buffer: max_bits * 64 bytes (~1.2 MB) */
     uint8_t *vit_tb;
@@ -307,6 +311,10 @@ struct wc_ofdm_ctx {
 
 void wc_ofdm_beacons_only(wc_ofdm_ctx_t *ctx, int on) {
     if (ctx) ctx->beacons_only = on;
+}
+
+void wc_ofdm_half_lines(wc_ofdm_ctx_t *ctx, int on) {
+    if (ctx) ctx->half_lines = on;
 }
 
 static int ensure_pair_cap(float **pr, float **pi, size_t *pcap, size_t need) {
@@ -472,6 +480,7 @@ void wc_ofdm_destroy(wc_ofdm_ctx_t *ctx) {
     free(ctx->dec1_i);
     free(ctx->chunk);
     free(ctx->window);
+    for (int w = 0; w < 4 * 4; w++) free(ctx->dsss_win[w]);
     free(ctx->vit_tb);
     free(ctx->llr_depunc);
     free(ctx->dec_bits);
@@ -1821,18 +1830,66 @@ static void demod_cck_payload(const float *sr, const float *si,
     }
 }
 
-static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
-                             const float *sr, const float *si, size_t n,
-                             uint64_t start_ts_us, uint16_t ch_mhz, float cal_db,
-                             wc_ofdm_frame_cb cb, void *user) {
-    /* Minimum short-preamble 14B MPDU at 11 Mbps = (72 + 24)*20 + ceil(14*160/11) ~ 2124 samples */
-    if (n < 2100u) return 0;
+/* The payload of a DSSS/CCK frame whose PLCP header has been decoded. */
+typedef struct {
+    const float *sr, *si;
+    size_t at;                /* first payload symbol (1 and 2 Mbps) */
+    double cck_at;            /* the same with sub-sample timing (5.5 and 11 Mbps) */
+    uint8_t rate_500k;
+    float cfo_ang, prev_r, prev_i;
+    uint32_t dsc;
+} dsss_payload_t;
 
+static void demod_dsss_payload(const dsss_payload_t *d, uint16_t bytes, uint8_t *out) {
+    if (d->rate_500k > 4u) {
+        demod_cck_payload(d->sr, d->si, d->cck_at, bytes, d->rate_500k == 22u,
+                          d->cfo_ang, d->prev_r, d->prev_i, d->dsc, out);
+        return;
+    }
+    const float cfo_c = cosf(d->cfo_ang), cfo_s = sinf(d->cfo_ang);
+    const int per_byte = d->rate_500k == 2u ? 8 : 4;
+    float pr = d->prev_r, pi = d->prev_i;
+    uint32_t dsc = d->dsc;
+    size_t at = d->at;
+    for (uint16_t bi = 0; bi < bytes; bi++) {
+        uint8_t bv = 0;
+        for (int q = 0; q < per_byte; q++, at += 20u) {
+            float zr, zi;
+            barker_corr20(d->sr, d->si, at, &zr, &zi);
+            float dr = zr * pr + zi * pi, di = zi * pr - zr * pi;
+            pr = zr;
+            pi = zi;
+            float cr = dr * cfo_c + di * cfo_s;
+            if (per_byte == 8) {
+                bv |= (uint8_t)(dsss_descramble_bit(&dsc, (cr < 0.0f) ? 1u : 0u) << q);
+            } else {
+                uint8_t b0, b1;
+                dsss_slice_dqpsk(cr, di * cfo_c - dr * cfo_s, &b0, &b1);
+                bv |= (uint8_t)(dsss_descramble_bit(&dsc, b0) << (2 * q));
+                bv |= (uint8_t)(dsss_descramble_bit(&dsc, b1) << (2 * q + 1));
+            }
+        }
+        out[bi] = bv;
+    }
+}
+
+/* Decodes from *pos_io on. Unless `final`, it stops where a frame could reach past the window and
+ * sets *need_io to the window length it wants before it is called again. Samples before
+ * *min_start_io are never used again; the caller keeps DSSS_BACK samples before *pos_io. */
+#define DSSS_BACK 1280u
+static size_t demod_dsss_window(wc_ofdm_ctx_t *ctx, const float *sr, const float *si, size_t n,
+                                size_t *pos_io, size_t *min_start_io, size_t *need_io, int final, uint64_t base,
+                                uint64_t start_ts_us, uint16_t ch_mhz, float cal_db,
+                                wc_ofdm_frame_cb cb, void *user) {
     size_t decoded_frames = 0;
-    size_t min_start = 0;
-    size_t pos = 0;
+    size_t min_start = *min_start_io;
+    size_t pos = *pos_io;
+    /* Minimum short-preamble 14B MPDU at 11 Mbps = (72 + 24)*20 + ceil(14*160/11) ~ 2124 samples;
+     * a window that is not the last one also has to hold the preamble search and the header. */
+    const size_t tail = final ? 2100u : 220u * 20u + 48u * 20u + 40u;
+    *need_io = 0;
 
-    while (pos + 2100u <= n) {
+    while (pos + tail <= n) {
         /* 1. Fast coarse energy check over 160 samples (8 us) */
         float raw_e = 0.0f;
         for (size_t i = 0; i < 160u; i += 2u) {
@@ -2028,56 +2085,31 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                 size_t exact_end = (size_t)ceil(cck_base + (double)n_cck_syms * (160.0 / 11.0));
                 pkt_end = (last_need > exact_end) ? last_need : exact_end;
             }
-            if (pkt_end > n) break;
-
-            memset(ctx->mpdu_buf, 0, psdu_len);
-            if (dsss_mode == DSSS_1M) {
-                for (uint16_t bi = 0; bi < psdu_len; bi++) {
-                    uint8_t bv = 0;
-                    for (int bit = 0; bit < 8; bit++) {
-                        size_t ds = (size_t)bi * 8u + (size_t)bit;
-                        float dzr, dzi;
-                        barker_corr20(sr, si, data_sym_base + ds * 20u, &dzr, &dzi);
-                        float ddr = dzr * h_prev_r + dzi * h_prev_i;
-                        float ddi = dzi * h_prev_r - dzr * h_prev_i;
-                        h_prev_r = dzr; h_prev_i = dzi;
-                        float cr = ddr * cfo_c + ddi * cfo_s;
-                        uint8_t ob = dsss_descramble_bit(&h_dsc, (cr < 0.0f) ? 1u : 0u);
-                        bv |= (uint8_t)(ob << bit);
-                    }
-                    ctx->mpdu_buf[bi] = bv;
+            if (ctx->beacons_only && psdu_len < 40u) break;
+            const dsss_payload_t pay = { sr, si, data_sym_base, cck_base, rate_500k, cfo_ang, h_prev_r, h_prev_i, h_dsc };
+            if (ctx->beacons_only) {
+                if (data_sym_base + 400u > n) { /* the first byte is not all here yet */
+                    if (final) break;
+                    *need_io = pkt_end;
+                    goto out;
                 }
-            } else if (dsss_mode == DSSS_2M) {
-                for (uint16_t bi = 0; bi < psdu_len; bi++) {
-                    uint8_t bv = 0;
-                    for (int q = 0; q < 4; q++) {
-                        size_t ds = (size_t)bi * 4u + (size_t)q;
-                        float dzr, dzi;
-                        barker_corr20(sr, si, data_sym_base + ds * 20u, &dzr, &dzi);
-                        float ddr = dzr * h_prev_r + dzi * h_prev_i;
-                        float ddi = dzi * h_prev_r - dzr * h_prev_i;
-                        h_prev_r = dzr; h_prev_i = dzi;
-                        float cr = ddr * cfo_c + ddi * cfo_s;
-                        float ci = ddi * cfo_c - ddr * cfo_s;
-                        uint8_t b0, b1;
-                        dsss_slice_dqpsk(cr, ci, &b0, &b1);
-                        uint8_t ob0 = dsss_descramble_bit(&h_dsc, b0);
-                        uint8_t ob1 = dsss_descramble_bit(&h_dsc, b1);
-                        bv |= (uint8_t)((ob0 << (2 * q)) | (ob1 << (2 * q + 1)));
-                    }
-                    ctx->mpdu_buf[bi] = bv;
-                }
-            } else {
-                demod_cck_payload(sr, si, cck_base, psdu_len, (dsss_mode == DSSS_11M),
-                                  cfo_ang, h_prev_r, h_prev_i, h_dsc, ctx->mpdu_buf);
+                demod_dsss_payload(&pay, 1u, ctx->mpdu_buf);
+                if (ctx->mpdu_buf[0] != 0x80u && ctx->mpdu_buf[0] != 0x50u) break;
             }
+            if (pkt_end > n) {
+                if (final) break;
+                *need_io = pkt_end;
+                goto out;
+            }
+            demod_dsss_payload(&pay, psdu_len, ctx->mpdu_buf);
 
             uint32_t calc_crc = wc_ofdm_crc32(ctx->mpdu_buf, (size_t)psdu_len - 4u);
             uint32_t pkt_crc = (uint32_t)ctx->mpdu_buf[psdu_len - 4u]
                              | ((uint32_t)ctx->mpdu_buf[psdu_len - 3u] << 8)
                              | ((uint32_t)ctx->mpdu_buf[psdu_len - 2u] << 16)
                              | ((uint32_t)ctx->mpdu_buf[psdu_len - 1u] << 24);
-            if (calc_crc == pkt_crc) {
+            const int damaged = calc_crc != pkt_crc;
+            if (!damaged || (ctx->beacons_only && beacon_header_ok(ctx->mpdu_buf))) {
                 float pwr_acc = 0.0f;
                 size_t pwr_base = (hdr_sym_base >= 640u) ? (hdr_sym_base - 640u) : sym0;
                 size_t pwr_cnt = hdr_sym_base - pwr_base;
@@ -2091,12 +2123,13 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
                 if (rssi_f > 0.0f) rssi_f = 0.0f;
 
                 wc_ofdm_frame_t frame = { 0 };
-                frame.ts_us = start_ts_us + (uint64_t)(sym0 / 20u);
+                frame.ts_us = start_ts_us + (base + sym0) / 20u;
                 frame.channel_mhz = ch_mhz;
                 frame.rate_500kbps = rate_500k;
                 frame.rssi_dbm = (int8_t)lrintf(rssi_f);
-                frame.mpdu_len = psdu_len;
+                frame.mpdu_len = damaged ? 24u : psdu_len;
                 frame.mpdu = ctx->mpdu_buf;
+                frame.header_only = (uint8_t)damaged;
                 if (cb) cb(&frame, user);
                 decoded_frames++;
                 min_start = pkt_end;
@@ -2111,7 +2144,17 @@ static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx,
         }
     }
 
+out:
+    *pos_io = pos;
+    *min_start_io = min_start;
     return decoded_frames;
+}
+
+static size_t demod_dsss_20m(wc_ofdm_ctx_t *ctx, const float *sr, const float *si, size_t n,
+                             uint64_t start_ts_us, uint16_t ch_mhz, float cal_db,
+                             wc_ofdm_frame_cb cb, void *user) {
+    size_t pos = 0, min_start = 0, need;
+    return demod_dsss_window(ctx, sr, si, n, &pos, &min_start, &need, 1, 0, start_ts_us, ch_mhz, cal_db, cb, user);
 }
 
 /* ---- Wideband polyphase channelizer + per-channel OFDM (& 2.4 GHz DSSS) demod ---- */
@@ -2139,6 +2182,7 @@ typedef struct {
     const float *re, *im;     /* either float input ... */
     const uint32_t *words;    /* ... or dense14 words */
     float mean_i, mean_q, q_sign;
+    int half_lines;           /* `words` has two samples, then two empty words, in every 16 bytes */
 } src_t;
 
 /* Inlined once per M so that every loop has a fixed length. */
@@ -2152,12 +2196,16 @@ void load_branches(const src_t *s, const uint32_t M, size_t at, size_t blocks, f
             }
         return;
     }
-    const uint32_t *restrict w = s->words + at;
+    const uint32_t *restrict w = s->words + (s->half_lines ? 2u * at : at);
     const float mi = s->mean_i, mq = s->mean_q, sg = s->q_sign;
     for (size_t b = 0; b < blocks; b += 8u) {
         uint32_t t[MAX_CHANNELS][8];
-        for (uint32_t l = 0; l < 8u; l++)
-            for (uint32_t p = 0; p < M; p++) t[p][l] = w[(b + l) * M + p];
+        if (s->half_lines)
+            for (uint32_t l = 0; l < 8u; l++)
+                for (uint32_t p = 0; p < M; p++) t[p][l] = w[((b + l) * M + (p & ~1u)) * 2u + (p & 1u)];
+        else
+            for (uint32_t l = 0; l < 8u; l++)
+                for (uint32_t p = 0; p < M; p++) t[p][l] = w[(b + l) * M + p];
         for (uint32_t p = 0; p < M; p++) {
             float *r = xr + p * ROW + PFB_HIST + b, *i = xi + p * ROW + PFB_HIST + b;
             for (uint32_t l = 0; l < 8u; l++) {
@@ -2168,9 +2216,10 @@ void load_branches(const src_t *s, const uint32_t M, size_t at, size_t blocks, f
     }
 }
 
-/* Polyphase filter, +10 MHz shift and M-point FFT for four blocks at a time. */
+/* Polyphase filter and M-point FFT for four blocks at a time; `odd` puts the channel centres half a
+ * channel (10 MHz) off the recording's centre. */
 static inline __attribute__((always_inline))
-void channelize(const wc_ofdm_ctx_t *ctx, const uint32_t M, const float *restrict xr, const float *restrict xi,
+void channelize(const wc_ofdm_ctx_t *ctx, const float (*taps)[PFB_TAPS_PER_BRANCH], const uint32_t M, const int odd, const float *restrict xr, const float *restrict xi,
                 size_t blocks, float *const *dr, float *const *di) {
     /* The shift by half a channel flips its sign every block (chunks start on an even block). */
     uint32_t rev[MAX_CHANNELS], lg = 0;
@@ -2179,7 +2228,7 @@ void channelize(const wc_ofdm_ctx_t *ctx, const uint32_t M, const float *restric
     for (uint32_t p = 0; p < M; p++) {
         rev[p] = 0;
         for (uint32_t b = 0; b < lg; b++) if (p & (1u << b)) rev[p] |= 1u << (lg - 1u - b);
-        for (uint32_t t = 0; t < PFB_TAPS_PER_BRANCH; t++) h[p][t] = ctx->pfb_h[p][t] * ((t & 1u) ? -1.0f : 1.0f);
+        for (uint32_t t = 0; t < PFB_TAPS_PER_BRANCH; t++) h[p][t] = taps[p][t] * ((odd && (t & 1u)) ? -1.0f : 1.0f);
     }
     static const v4f flip = { 1, -1, 1, -1 };
     for (size_t b = 0; b < blocks; b += 4u) {
@@ -2191,6 +2240,7 @@ void channelize(const wc_ofdm_ctx_t *ctx, const uint32_t M, const float *restric
                 ar += h[p][t] * v4_load(pr - t);
                 ai += h[p][t] * v4_load(pi - t);
             }
+            if (!odd) { r[rev[p]] = ar; i[rev[p]] = ai; continue; }
             const v4f sr = ctx->shift_r[2u * p] * flip, si = ctx->shift_i[2u * p] * flip;
             r[rev[p]] = ar * sr - ai * si;
             i[rev[p]] = ar * si + ai * sr;
@@ -2220,7 +2270,7 @@ void channelize(const wc_ofdm_ctx_t *ctx, const uint32_t M, const float *restric
 static __attribute__((noinline)) void channelize_chunk(const wc_ofdm_ctx_t *ctx, const src_t *s, size_t b0, size_t nb,
                                                        float *xr, float *xi, float *const *dr, float *const *di) {
     switch (ctx->n_ch) {
-#define CASE(M) case M: load_branches(s, M, b0 * M, nb, xr, xi); channelize(ctx, M, xr, xi, nb, dr, di); break
+#define CASE(M) case M: load_branches(s, M, b0 * M, nb, xr, xi); channelize(ctx, ctx->pfb_h, M, 1, xr, xi, nb, dr, di); break
     CASE(2u);
     CASE(4u);
     CASE(8u);
@@ -2234,17 +2284,52 @@ static __attribute__((noinline)) void channelize_chunk(const wc_ofdm_ctx_t *ctx,
     }
 }
 
+/* One channel's place in its demodulator windows. */
+typedef struct {
+    size_t have, pos, need;           /* OFDM */
+    size_t b_have, b_pos, b_min, b_need; /* DSSS */
+    uint64_t base, b_base;
+} chan_t;
+
+static int alloc_stream(wc_ofdm_ctx_t *ctx, uint32_t windows, uint32_t rows) {
+    if (ctx->n_window < windows) {
+        free(ctx->window);
+        ctx->window = (float *)malloc(2u * windows * WINDOW_STRIDE * sizeof(float));
+        ctx->n_window = ctx->window ? windows : 0u;
+    }
+    if (ctx->n_chunk < rows) {
+        free(ctx->chunk);
+        ctx->chunk = (float *)calloc(2u * rows * ROW, sizeof(float));
+        ctx->n_chunk = ctx->chunk ? rows : 0u;
+    }
+    return ctx->window && ctx->chunk ? 0 : -1;
+}
+
+/* `nb` new samples are in the window: decode what is complete and keep only what is still needed. */
+static size_t ofdm_advance(wc_ofdm_ctx_t *ctx, chan_t *c, float *wr, float *wi, size_t nb, int final,
+                           uint64_t start_ts_us, uint16_t mhz, float cal_db, wc_ofdm_frame_cb cb, void *user) {
+    c->have += nb;
+    if (c->have < c->need && !final) return 0;
+    size_t got = demod_channel_window(ctx, wr, wi, c->have, &c->pos, &c->need, final,
+                                      c->base, start_ts_us, mhz, cal_db, cb, user);
+    size_t left = c->have - c->pos;
+    memmove(wr, wr + c->pos, left * sizeof(float));
+    memmove(wi, wi + c->pos, left * sizeof(float));
+    c->base += c->pos;
+    c->need = c->need > c->pos ? c->need - c->pos : 0u;
+    c->have = left;
+    c->pos = 0;
+    return got;
+}
+
 static size_t process_stream(wc_ofdm_ctx_t *ctx, const src_t *src, size_t n_samp,
                              uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
                              wc_ofdm_frame_cb cb, void *user) {
     const uint32_t M = ctx->n_ch;
     size_t n_blocks = n_samp / M / 8u * 8u, total = 0;
-    if (n_blocks < 400u) return 0;
-    if (!ctx->window && !(ctx->window = (float *)malloc(2u * M * WINDOW_STRIDE * sizeof(float)))) return 0;
-    if (!ctx->chunk && !(ctx->chunk = (float *)malloc(2u * M * ROW * sizeof(float)))) return 0;
+    if (n_blocks < 400u || alloc_stream(ctx, M, M)) return 0;
     float *xr = ctx->chunk, *xi = xr + M * ROW;
-    size_t have[MAX_CHANNELS] = { 0 }, pos[MAX_CHANNELS] = { 0 }, need[MAX_CHANNELS] = { 0 };
-    uint64_t base[MAX_CHANNELS] = { 0 };
+    chan_t ch[MAX_CHANNELS] = { 0 };
     for (uint32_t p = 0; p < M; p++) {
         memset(xr + p * ROW, 0, PFB_HIST * sizeof(*xr));
         memset(xi + p * ROW, 0, PFB_HIST * sizeof(*xi));
@@ -2255,30 +2340,121 @@ static size_t process_stream(wc_ofdm_ctx_t *ctx, const src_t *src, size_t n_samp
         int final = b0 + nb == n_blocks;
         float *dr[MAX_CHANNELS], *di[MAX_CHANNELS];
         for (uint32_t k = 0; k < M; k++) {
-            dr[k] = ctx->window + 2u * k * WINDOW_STRIDE + have[k];
+            dr[k] = ctx->window + 2u * k * WINDOW_STRIDE + ch[k].have;
             di[k] = dr[k] + WINDOW_STRIDE;
         }
         channelize_chunk(ctx, src, b0, nb, xr, xi, dr, di);
 
         for (uint32_t k = 0; k < M; k++) {
             float *wr = ctx->window + 2u * k * WINDOW_STRIDE, *wi = wr + WINDOW_STRIDE;
-            have[k] += nb;
-            if (have[k] < need[k] && !final) continue;
             int32_t sk = k < M / 2u ? (int32_t)k : (int32_t)k - (int32_t)M;
             int32_t mhz = (int32_t)center_mhz + sk * 20 + 10;
             if (mhz >= 2400 && mhz <= 7200)
-                total += demod_channel_window(ctx, wr, wi, have[k], &pos[k], &need[k], final,
-                                              base[k], start_ts_us, (uint16_t)mhz, cal_db, cb, user);
-            else
-                pos[k] = have[k];
-            /* Keep only what is still needed. */
-            size_t left = have[k] - pos[k];
-            memmove(wr, wr + pos[k], left * sizeof(float));
-            memmove(wi, wi + pos[k], left * sizeof(float));
-            base[k] += pos[k];
-            need[k] = need[k] > pos[k] ? need[k] - pos[k] : 0u;
-            have[k] = left;
-            pos[k] = 0;
+                total += ofdm_advance(ctx, &ch[k], wr, wi, nb, final, start_ts_us, (uint16_t)mhz, cal_db, cb, user);
+        }
+    }
+    return total;
+}
+
+/* Rotate branch samples by step * 5 MHz; the pattern repeats every four blocks. */
+static void rotate_branches(const float *tr, const float *ti, uint32_t M, uint32_t step, size_t nb,
+                            const float *restrict ar, const float *restrict ai, float *restrict xr, float *restrict xi) {
+    for (uint32_t p = 0; p < M; p++) {
+        float c4[4], s4[4];
+        for (uint32_t b = 0; b < 4u; b++) {
+            c4[b] = tr[(step * (b * M + p)) & (4u * M - 1u)];
+            s4[b] = ti[(step * (b * M + p)) & (4u * M - 1u)];
+        }
+        const v4f c = v4_load(c4), s = v4_load(s4);
+        const float *r = ar + p * ROW + PFB_HIST, *i = ai + p * ROW + PFB_HIST;
+        float *yr = xr + p * ROW + PFB_HIST, *yi = xi + p * ROW + PFB_HIST;
+        for (size_t b = 0; b < nb; b += 4u) {
+            v4f vr = v4_load(r + b), vi = v4_load(i + b);
+            v4_store(yr + b, vr * c - vi * s);
+            v4_store(yi + b, vr * s + vi * c);
+        }
+    }
+}
+
+static int dsss_append(wc_ofdm_ctx_t *ctx, uint32_t w, chan_t *c, const float *r, const float *i, size_t nb) {
+    if (c->b_have + nb > ctx->dsss_cap[w]) {
+        size_t cap = 2u * (c->b_have + nb) + 8192u;
+        float *n = (float *)malloc(2u * cap * sizeof(float));
+        if (!n) return -1;
+        if (c->b_have) {
+            memcpy(n, ctx->dsss_win[w], c->b_have * sizeof(float));
+            memcpy(n + cap, ctx->dsss_win[w] + ctx->dsss_cap[w], c->b_have * sizeof(float));
+        }
+        free(ctx->dsss_win[w]);
+        ctx->dsss_win[w] = n;
+        ctx->dsss_cap[w] = cap;
+    }
+    memcpy(ctx->dsss_win[w] + c->b_have, r, nb * sizeof(float));
+    memcpy(ctx->dsss_win[w] + ctx->dsss_cap[w] + c->b_have, i, nb * sizeof(float));
+    c->b_have += nb;
+    return 0;
+}
+
+static size_t dsss_advance(wc_ofdm_ctx_t *ctx, uint32_t w, chan_t *c, int final,
+                           uint64_t start_ts_us, uint16_t mhz, float cal_db, wc_ofdm_frame_cb cb, void *user) {
+    if (c->b_have < c->b_need && !final) return 0;
+    float *r = ctx->dsss_win[w], *i = r + ctx->dsss_cap[w];
+    size_t got = demod_dsss_window(ctx, r, i, c->b_have, &c->b_pos, &c->b_min, &c->b_need, final,
+                                   c->b_base, start_ts_us, mhz, cal_db, cb, user);
+    size_t at = c->b_pos < c->b_have ? c->b_pos : c->b_have, drop = at > DSSS_BACK ? (at - DSSS_BACK) / 20u * 20u : 0u;
+    if (drop < 4096u) return got;
+    c->b_have -= drop;
+    memmove(r, r + drop, c->b_have * sizeof(float));
+    memmove(i, i + drop, c->b_have * sizeof(float));
+    c->b_pos -= drop;
+    c->b_base += drop;
+    c->b_min = c->b_min > drop ? c->b_min - drop : 0u;
+    c->b_need = c->b_need > drop ? c->b_need - drop : 0u;
+    return got;
+}
+
+/* 2.4 GHz: the channels are 5 MHz apart, so the filter bank runs four times on rotated samples. */
+static size_t process_stream_2g(wc_ofdm_ctx_t *ctx, const src_t *src, const uint32_t M, size_t n_samp,
+                                uint64_t start_ts_us, uint16_t center_mhz, float cal_db,
+                                wc_ofdm_frame_cb cb, void *user) {
+    size_t n_blocks = n_samp / M / 8u * 8u, total = 0;
+    if (n_blocks < 400u || alloc_stream(ctx, 4u * M, 5u * M)) return 0;
+    const int own = M == ctx->n_ch;
+    const float (*taps)[PFB_TAPS_PER_BRANCH] = own ? (const float (*)[PFB_TAPS_PER_BRANCH])ctx->pfb_h : (const float (*)[PFB_TAPS_PER_BRANCH])ctx->pfb4_h;
+    const float *tr = own ? ctx->shift_r : ctx->shift4_r, *ti = own ? ctx->shift_i : ctx->shift4_i;
+    float *raw_r = ctx->chunk, *raw_i = raw_r + M * ROW;
+    chan_t ch[4 * 4] = { 0 };
+    for (uint32_t row = 2u * M; row < 10u * M; row++) memset(ctx->chunk + row * ROW, 0, PFB_HIST * sizeof(float));
+
+    for (size_t b0 = 0; b0 < n_blocks; b0 += CHUNK_BLOCKS) {
+        size_t nb = n_blocks - b0 < CHUNK_BLOCKS ? n_blocks - b0 : CHUNK_BLOCKS;
+        int final = b0 + nb == n_blocks;
+        if (M == 4u) load_branches(src, 4u, b0 * 4u, nb, raw_r, raw_i);
+        else load_branches(src, 2u, b0 * 2u, nb, raw_r, raw_i);
+        for (uint32_t step = 0; step < 4u; step++) {
+            float *xr = ctx->chunk + (2u + 2u * step) * M * ROW, *xi = xr + M * ROW;
+            float *dr[MAX_CHANNELS], *di[MAX_CHANNELS];
+            for (uint32_t k = 0; k < M; k++) {
+                dr[k] = ctx->window + 2u * (step * M + k) * WINDOW_STRIDE + ch[step * M + k].have;
+                di[k] = dr[k] + WINDOW_STRIDE;
+            }
+            rotate_branches(tr, ti, M, step, nb, raw_r, raw_i, xr, xi);
+            if (M == 4u) channelize(ctx, taps, 4u, 0, xr, xi, nb, dr, di);
+            else channelize(ctx, taps, 2u, 0, xr, xi, nb, dr, di);
+            for (uint32_t p = 0; p < M; p++) {
+                memmove(xr + p * ROW, xr + p * ROW + nb, PFB_HIST * sizeof(*xr));
+                memmove(xi + p * ROW, xi + p * ROW + nb, PFB_HIST * sizeof(*xi));
+            }
+            for (uint32_t k = 0; k < M; k++) {
+                const uint32_t w = step * M + k;
+                int32_t sk = k < M / 2u ? (int32_t)k : (int32_t)k - (int32_t)M;
+                int32_t mhz = (int32_t)center_mhz + sk * 20 + (int32_t)step * 5;
+                if (!is_valid_2g_channel_mhz(mhz)) continue;
+                if (dsss_append(ctx, w, &ch[w], dr[k], di[k], nb)) return total;
+                float *wr = ctx->window + 2u * w * WINDOW_STRIDE;
+                total += ofdm_advance(ctx, &ch[w], wr, wr + WINDOW_STRIDE, nb, final, start_ts_us, (uint16_t)mhz, cal_db, cb, user);
+                total += dsss_advance(ctx, w, &ch[w], final, start_ts_us, (uint16_t)mhz, cal_db, cb, user);
+            }
         }
     }
     return total;
@@ -2349,117 +2525,8 @@ size_t wc_ofdm_process_cf32(wc_ofdm_ctx_t *ctx,
         Meff = 4u;
     }
 
-    size_t n_blocks = src_len / Meff;
-    if (n_blocks < 400u) return 0;
-    if (ensure_sub_cap(ctx, n_blocks) < 0) return 0;
-
-    static const uint32_t steps[4] = { 2u, 3u, 0u, 1u };
-
-    const float (*use_pfb)[PFB_TAPS_PER_BRANCH] = (Meff == 4u && M > 4u) ? ctx->pfb4_h : ctx->pfb_h;
-    const float *use_shr = (Meff == 4u && M > 4u) ? ctx->shift4_r : ctx->shift_r;
-    const float *use_shi = (Meff == 4u && M > 4u) ? ctx->shift4_i : ctx->shift_i;
-
-    size_t total = 0;
-    uint32_t shift_mask = (4u * Meff) - 1u;
-
-    for (int pass = 0; pass < 4; pass++) {
-        uint32_t step = steps[pass];
-        int32_t offset_mhz = (int32_t)(step * 5u);
-
-        float dl_r[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
-        float dl_i[MAX_CHANNELS][PFB_TAPS_PER_BRANCH];
-        memset(dl_r, 0, sizeof(dl_r));
-        memset(dl_i, 0, sizeof(dl_i));
-
-        float fft_r[MAX_CHANNELS], fft_i[MAX_CHANNELS];
-        uint32_t shift_idx = 0u;
-
-        for (size_t blk = 0; blk < n_blocks; blk++) {
-            size_t base = blk * Meff;
-            for (uint32_t p = 0; p < Meff; p++) {
-                float xr = src_r[base + p];
-                float xi = src_i[base + p];
-                float sr = use_shr[shift_idx];
-                float si = use_shi[shift_idx];
-                shift_idx = (shift_idx + step) & shift_mask;
-                float mr = xr * sr - xi * si;
-                float mi = xr * si + xi * sr;
-
-                for (int t = PFB_TAPS_PER_BRANCH - 1; t > 0; t--) {
-                    dl_r[p][t] = dl_r[p][t - 1];
-                    dl_i[p][t] = dl_i[p][t - 1];
-                }
-                dl_r[p][0] = mr;
-                dl_i[p][0] = mi;
-
-                const float *hp = use_pfb[p];
-                float ar = 0.0f, ai = 0.0f;
-                for (int t = 0; t < PFB_TAPS_PER_BRANCH; t++) {
-                    ar += hp[t] * dl_r[p][t];
-                    ai += hp[t] * dl_i[p][t];
-                }
-                fft_r[p] = ar;
-                fft_i[p] = ai;
-            }
-            if (Meff == 4u) {
-                /* Zero-multiplication 4-point forward DFT */
-                float r0 = fft_r[0], i0 = fft_i[0];
-                float r1 = fft_r[1], i1 = fft_i[1];
-                float r2 = fft_r[2], i2 = fft_i[2];
-                float r3 = fft_r[3], i3 = fft_i[3];
-                float sr02 = r0 + r2, si02 = i0 + i2;
-                float dr02 = r0 - r2, di02 = i0 - i2;
-                float sr13 = r1 + r3, si13 = i1 + i3;
-                float dr13 = r1 - r3, di13 = i1 - i3;
-                ctx->sub_r[0][blk] = sr02 + sr13; ctx->sub_i[0][blk] = si02 + si13;
-                ctx->sub_r[1][blk] = dr02 + di13; ctx->sub_i[1][blk] = di02 - dr13;
-                ctx->sub_r[2][blk] = sr02 - sr13; ctx->sub_i[2][blk] = si02 - si13;
-                ctx->sub_r[3][blk] = dr02 - di13; ctx->sub_i[3][blk] = di02 + dr13;
-            } else {
-                fft_radix2_small(fft_r, fft_i, (int)Meff, 0);
-                for (uint32_t k = 0; k < Meff; k++) {
-                    ctx->sub_r[k][blk] = fft_r[k];
-                    ctx->sub_i[k][blk] = fft_i[k];
-                }
-            }
-        }
-
-        float ch_max_pwr[MAX_CHANNELS];
-        float global_max_pwr = 0.0f;
-        float min_mean_pwr = 1e30f;
-        for (uint32_t k = 0; k < Meff; k++) {
-            float mp = 0.0f, sum_p = 0.0f;
-            size_t cnt_p = 0;
-            const float *sr = ctx->sub_r[k], *si = ctx->sub_i[k];
-            for (size_t b = 0; b + 16u <= n_blocks; b += 16u) {
-                float p = 0.5f * (sr[b] * sr[b] + si[b] * si[b] + sr[b + 8] * sr[b + 8] + si[b + 8] * si[b + 8]);
-                if (p > mp) mp = p;
-                sum_p += p;
-                cnt_p++;
-            }
-            ch_max_pwr[k] = mp;
-            if (mp > global_max_pwr) global_max_pwr = mp;
-            float mean_p = (cnt_p > 0u) ? (sum_p / (float)cnt_p) : 0.0f;
-            if (mean_p < min_mean_pwr) min_mean_pwr = mean_p;
-        }
-
-        float noise_gate = min_mean_pwr * 3.0f;
-        float dyn_floor = global_max_pwr * 1e-6f;
-        float min_ch_pwr = (noise_gate > dyn_floor) ? noise_gate : dyn_floor;
-
-        for (uint32_t k = 0; k < Meff; k++) {
-            if (ch_max_pwr[k] < min_ch_pwr) continue;
-            int32_t signed_k = (k < (Meff / 2u)) ? (int32_t)k : ((int32_t)k - (int32_t)Meff);
-            int32_t ch_mhz = (int32_t)center_mhz + signed_k * 20 + offset_mhz;
-            if (!is_valid_2g_channel_mhz(ch_mhz)) continue;
-            total += demod_channel_20m(ctx, ctx->sub_r[k], ctx->sub_i[k], n_blocks,
-                                       start_ts_us, (uint16_t)ch_mhz, cal_db, cb, user);
-            total += demod_dsss_20m(ctx, ctx->sub_r[k], ctx->sub_i[k], n_blocks,
-                                    start_ts_us, (uint16_t)ch_mhz, cal_db, cb, user);
-        }
-    }
-
-    return total;
+    const src_t src = { .re = src_r, .im = src_i };
+    return process_stream_2g(ctx, &src, Meff, src_len, start_ts_us, center_mhz, cal_db, cb, user);
 }
 
 size_t wc_ofdm_process_dense14(wc_ofdm_ctx_t *ctx,
@@ -2472,6 +2539,10 @@ size_t wc_ofdm_process_dense14(wc_ofdm_ctx_t *ctx,
     if (ctx->n_ch > 1u && (center_mhz < 2400u || center_mhz >= 2500u)) {
         const src_t src = { .words = words, .mean_i = mean_i, .mean_q = mean_q, .q_sign = q_sign };
         return process_stream(ctx, &src, n_samp, start_ts_us, center_mhz, cal_db, cb, user);
+    }
+    if (ctx->n_ch == 2u || ctx->n_ch == 4u) {
+        const src_t src = { .words = words, .mean_i = mean_i, .mean_q = mean_q, .q_sign = q_sign, .half_lines = ctx->half_lines };
+        return process_stream_2g(ctx, &src, ctx->n_ch, n_samp, start_ts_us, center_mhz, cal_db, cb, user);
     }
     if (ensure_pair_cap(&ctx->in_r, &ctx->in_i, &ctx->max_in_len, n_samp) < 0) return 0;
     for (size_t k = 0; k < n_samp; k++) {

@@ -54,8 +54,8 @@ read bytes; no capture into a mapped burst, also after a move or a partial unmap
 reading process (it gets `SIGBUS`) left no kernel warning and no lost memory, and the card scanned
 again after a rebind.
 
-## MT7925: not measured
+## MT7925 and 2.4 GHz
 
-No MT7925 was available. Its 80 Msps burst of a beacon interval and the 22-block plan compile and are
-untested on hardware. The decoder half is checked: a 160 Msps MT7927 recording, filtered to 24 blocks
+Both were added later the same day and are measured in
+[another note](mt7925-receiver-fixes-2026-12-22.md). For the 80 Msps decoder: a 160 Msps MT7927 recording, filtered to 24 blocks
 of 80 Msps, gave the same 50 networks as the original and took 0.75 s on two cores.

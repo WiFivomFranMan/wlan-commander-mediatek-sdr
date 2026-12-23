@@ -1,6 +1,6 @@
 {
   "schema": "wlan-commander-mediatek-sdr/calibration/1",
-  "revision": 1,
+  "revision": 2,
   "policy": {
     "no_fixed_fudge_offset": true,
     "uncalibrated_unit": "dbfs",
@@ -59,13 +59,48 @@
       "transport": "pcie-gen2",
       "band_ghz": "2.4",
       "status": "estimated",
-      "offset_db": -88.3,
+      "offset_db": -107.5,
       "requires_gain_held": false,
       "provenance": {
-        "reference_instrument": "unverified_estimate",
-        "measured_date": null,
+        "reference_instrument": "the same card's own signal level for the same access points, normal driver",
+        "measured_date": "2026-12-22",
         "unit_id": null,
-        "notes": "Historical wc_mt7925_fft.c estimate; NOT qualified for LEVELS_DBM_CAL."
+        "evidence": "evidence/mt7925-receiver-fixes-2026-12-22.md",
+        "notes": "Holds at full receive gain. The chip drops its gain by about 13 dB on strong packets, and levels then read that much low; NOT qualified for LEVELS_DBM_CAL."
+      }
+    },
+    {
+      "id": "mt7925e-pcie-5g-est",
+      "capability_profile": "mt7925e-pcie-gen2",
+      "chip": "mt7925e",
+      "transport": "pcie-gen2",
+      "band_ghz": "5",
+      "status": "estimated",
+      "offset_db": -116.3,
+      "requires_gain_held": false,
+      "provenance": {
+        "reference_instrument": "the same card's own signal level for the same access points, normal driver",
+        "measured_date": "2026-12-22",
+        "unit_id": null,
+        "evidence": "evidence/mt7925-receiver-fixes-2026-12-22.md",
+        "notes": "Holds at full receive gain. The chip drops its gain by about 13 dB on strong packets, and levels then read that much low; NOT qualified for LEVELS_DBM_CAL."
+      }
+    },
+    {
+      "id": "mt7925e-pcie-6g-est",
+      "capability_profile": "mt7925e-pcie-gen2",
+      "chip": "mt7925e",
+      "transport": "pcie-gen2",
+      "band_ghz": "6",
+      "status": "estimated",
+      "offset_db": -115.3,
+      "requires_gain_held": false,
+      "provenance": {
+        "reference_instrument": "the same card's own signal level for the same access points, normal driver",
+        "measured_date": "2026-12-22",
+        "unit_id": null,
+        "evidence": "evidence/mt7925-receiver-fixes-2026-12-22.md",
+        "notes": "Holds at full receive gain. The chip drops its gain by about 13 dB on strong packets, and levels then read that much low; NOT qualified for LEVELS_DBM_CAL."
       }
     },
     {

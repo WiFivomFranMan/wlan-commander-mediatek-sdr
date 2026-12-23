@@ -41,6 +41,7 @@
  * SOFTWARE.
  */
 #include "wc_ble_demod.h"
+#include "wc_downconvert.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -50,10 +51,10 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#define WC_BLE_CHUNK_10M  8192u
+#define WC_BLE_CHUNK_10M  512u
 #define WC_BLE_STAGE2_LEN 49u
 #define WC_BLE_STAGE3_LEN 17u
-#define WC_BLE_MAX_S1_LEN 193u /* 12 * 16 + 1 for 160 Msps -> 10 Msps */
+#define WC_BLE_MAX_S1_LEN 193u /* 6 * 16 + 1 taps are used for 160 Msps -> 10 Msps */
 
 typedef struct {
     uint8_t  ch;
@@ -70,7 +71,7 @@ struct wc_ble_ctx {
     uint32_t rate_msps;
     uint32_t dec1;          /* rate_msps / 10 (2, 4, 8, 16) */
     uint32_t dec_total;     /* rate_msps / 5  (4, 8, 16, 32) */
-    size_t   n_taps1;       /* 12 * dec1 + 1 */
+    size_t   n_taps1;       /* 6 * dec1 + 1 */
     float    h1[WC_BLE_MAX_S1_LEN];
     float    h2[WC_BLE_STAGE2_LEN];
     float    h3[WC_BLE_STAGE3_LEN];
@@ -178,10 +179,11 @@ wc_ble_ctx_t *wc_ble_create(uint32_t rate_msps) {
     ctx->rate_msps = rate_msps;
     ctx->dec1 = rate_msps / 10u;
     ctx->dec_total = rate_msps / 5u;
-    ctx->n_taps1 = (size_t)ctx->dec1 * 12u + 1u;
+    ctx->n_taps1 = (size_t)ctx->dec1 * 6u + 1u;
 
-    /* Stage 1: rate_msps -> 10 Msps. Passband >= 1.0 MHz, stopband <= 5.0 MHz. */
-    design_kaiser_lpf(ctx->h1, ctx->n_taps1, 3.0 / (double)rate_msps, 6.5);
+    /* Stage 1: rate_msps -> 10 Msps. Passband 1.0 MHz, stopband 8.5 MHz: what is left between them
+     * folds outside the passband of stage 2. */
+    design_kaiser_lpf(ctx->h1, ctx->n_taps1, 4.7 / (double)rate_msps, 6.5);
     /* Stage 2: 10 Msps -> 5 Msps. Passband 0.65 MHz, stopband 1.50 MHz. */
     design_kaiser_lpf(ctx->h2, WC_BLE_STAGE2_LEN, 1.075 / 10.0, 6.5);
     /* Stage 3: 17-tap baseband channel filter at 5 Msps. */
@@ -372,110 +374,12 @@ static void parse_adv_pdu(wc_ble_pkt_t *pkt) {
 
 static void downconvert_to_5m(wc_ble_ctx_t *ctx,
                               const float *re, const float *im, size_t n_samp,
-                              double df_mhz, size_t n10, size_t n5) {
-    const size_t dec1 = (size_t)ctx->dec1;
-    const size_t n_taps1 = ctx->n_taps1;
-    const size_t half1 = (n_taps1 - 1u) / 2u;
-    const double dphi_nco = -2.0 * M_PI * (df_mhz / (double)ctx->rate_msps);
-    const float dc = (float)cos(dphi_nco);
-    const float ds = (float)sin(dphi_nco);
-
-    /* Stage 1: Frequency-shift to DC and decimate to 10 Msps in L2-friendly chunks */
-    for (size_t k1_start = 0; k1_start < n10; k1_start += WC_BLE_CHUNK_10M) {
-        size_t n10_chunk = n10 - k1_start;
-        if (n10_chunk > WC_BLE_CHUNK_10M) n10_chunk = WC_BLE_CHUNK_10M;
-
-        long long win_start = (long long)(k1_start * dec1) - (long long)half1;
-        long long win_end = (long long)((k1_start + n10_chunk - 1u) * dec1) + (long long)half1;
-        size_t win_len = (size_t)(win_end - win_start + 1);
-
-        float c = 1.0f, s = 0.0f;
-        int nco_valid = 0;
-        for (size_t w = 0; w < win_len; w++) {
-            long long m = win_start + (long long)w;
-            if (m < 0 || (size_t)m >= n_samp) {
-                ctx->mix_r[w] = 0.0f;
-                ctx->mix_i[w] = 0.0f;
-                nco_valid = 0;
-                continue;
-            }
-            if (!nco_valid || ((w & 255u) == 0u)) {
-                double ang = dphi_nco * (double)m;
-                c = (float)cos(ang);
-                s = (float)sin(ang);
-                nco_valid = 1;
-            } else {
-                float nc = c * dc - s * ds;
-                float ns = s * dc + c * ds;
-                c = nc;
-                s = ns;
-            }
-            float xr = re[m];
-            float xi = im[m];
-            ctx->mix_r[w] = xr * c - xi * s;
-            ctx->mix_i[w] = xr * s + xi * c;
-        }
-
-        for (size_t k1 = 0; k1 < n10_chunk; k1++) {
-            size_t center = k1 * dec1 + half1;
-            const float *pr = &ctx->mix_r[center - half1];
-            const float *pi = &ctx->mix_i[center - half1];
-            float ar = ctx->h1[half1] * pr[half1];
-            float ai = ctx->h1[half1] * pi[half1];
-            for (size_t t = 0; t < half1; t++) {
-                float h = ctx->h1[t];
-                size_t j = n_taps1 - 1u - t;
-                ar += h * (pr[t] + pr[j]);
-                ai += h * (pi[t] + pi[j]);
-            }
-            ctx->s10_r[k1_start + k1] = ar;
-            ctx->s10_i[k1_start + k1] = ai;
-        }
-    }
-
-    /* Stage 2: 49-tap FIR + decimate by 2 (10 Msps -> 5 Msps) */
-    const size_t half2 = (WC_BLE_STAGE2_LEN - 1u) / 2u;
-    for (size_t k2 = 0; k2 < n5; k2++) {
-        long long center = (long long)(k2 * 2u);
-        float ar = ctx->h2[half2] * ctx->s10_r[center];
-        float ai = ctx->h2[half2] * ctx->s10_i[center];
-        for (size_t t = 0; t < half2; t++) {
-            long long d = (long long)(half2 - t);
-            long long i_lo = center - d;
-            long long i_hi = center + d;
-            float sr = ((i_lo >= 0) ? ctx->s10_r[i_lo] : 0.0f) +
-                       (((size_t)i_hi < n10) ? ctx->s10_r[i_hi] : 0.0f);
-            float si = ((i_lo >= 0) ? ctx->s10_i[i_lo] : 0.0f) +
-                       (((size_t)i_hi < n10) ? ctx->s10_i[i_hi] : 0.0f);
-            float h = ctx->h2[t];
-            ar += h * sr;
-            ai += h * si;
-        }
-        ctx->s5_r[k2] = ar;
-        ctx->s5_i[k2] = ai;
-    }
-
-    /* Stage 3: 17-tap baseband channel filter at 5 Msps */
-    const size_t half3 = (WC_BLE_STAGE3_LEN - 1u) / 2u;
-    for (size_t k3 = 0; k3 < n5; k3++) {
-        long long center = (long long)k3;
-        float ar = ctx->h3[half3] * ctx->s5_r[k3];
-        float ai = ctx->h3[half3] * ctx->s5_i[k3];
-        for (size_t t = 0; t < half3; t++) {
-            long long d = (long long)(half3 - t);
-            long long i_lo = center - d;
-            long long i_hi = center + d;
-            float sr = ((i_lo >= 0) ? ctx->s5_r[i_lo] : 0.0f) +
-                       (((size_t)i_hi < n5) ? ctx->s5_r[i_hi] : 0.0f);
-            float si = ((i_lo >= 0) ? ctx->s5_i[i_lo] : 0.0f) +
-                       (((size_t)i_hi < n5) ? ctx->s5_i[i_hi] : 0.0f);
-            float h = ctx->h3[t];
-            ar += h * sr;
-            ai += h * si;
-        }
-        ctx->bb_r[k3] = ar;
-        ctx->bb_i[k3] = ai;
-    }
+                              int df_mhz, size_t n10, size_t n5) {
+    /* Stage 1: shift to DC, decimate to 10 Msps. Stage 2: 49 taps, to 5 Msps. Stage 3: 17-tap channel filter. */
+    wc_shift_decimate(re, im, n_samp, df_mhz, ctx->rate_msps, ctx->h1, ctx->n_taps1, ctx->dec1, WC_BLE_CHUNK_10M,
+                      ctx->mix_r, ctx->mix_i, ctx->s10_r, ctx->s10_i, n10);
+    wc_fir_decimate(ctx->h2, WC_BLE_STAGE2_LEN, 2u, ctx->s10_r, ctx->s10_i, n10, ctx->s5_r, ctx->s5_i, n5);
+    wc_fir_decimate(ctx->h3, WC_BLE_STAGE3_LEN, 1u, ctx->s5_r, ctx->s5_i, n5, ctx->bb_r, ctx->bb_i, n5);
 }
 
 static size_t demod_ble_channel(wc_ble_ctx_t *ctx,
@@ -489,7 +393,7 @@ static size_t demod_ble_channel(wc_ble_ctx_t *ctx,
     if (ensure_pair(&ctx->s10_r, &ctx->s10_i, &ctx->cap_s10, n10) < 0) return 0;
     if (ensure_s5_buffers(ctx, n5) < 0) return 0;
 
-    double df_mhz = (double)ch->mhz - (double)center_mhz;
+    int df_mhz = (int)ch->mhz - (int)center_mhz;
     downconvert_to_5m(ctx, re, im, n_samp, df_mhz, n10, n5);
 
     /* FM phase-step discriminator: arg(z[n] * conj(z[n-1])) */
